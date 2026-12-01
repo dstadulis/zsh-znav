@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "environment": {
-    "hardware": "Apple M2 Pro (Virtual)",
+    "hardware": "Apple M1 (Virtual)",
     "arch": "arm64",
     "os": "macOS 26.7.2",
     "zsh_version": "5.9",
@@ -12,43 +12,43 @@
   },
   "chpwd_latency_us": {
     "50": {
-      "znav": 736.53,
-      "cdr": 888.53,
-      "fork_floor": 2096.36,
-      "zoxide": 5000.53
+      "znav": 1034.77,
+      "cdr": 1286.98,
+      "fork_floor": 5206.88,
+      "zoxide": 6934.35
     },
     "500": {
-      "znav": 588.82,
-      "cdr": 19571.34,
-      "fork_floor": 1738.82,
-      "zoxide": 3499.34
+      "znav": 857.48,
+      "cdr": 23165.9,
+      "fork_floor": 4585.59,
+      "zoxide": 10872.09
     },
     "2000": {
-      "znav": 717.3,
-      "cdr": 218818.56,
-      "fork_floor": 1618.5,
-      "zoxide": 4500.64,
-      "speedup_vs_cdr": "305.1x",
-      "speedup_vs_zoxide": "6.3x",
+      "znav": 1378.53,
+      "cdr": 305528.01,
+      "fork_floor": 4332.49,
+      "zoxide": 7938.2,
+      "speedup_vs_cdr": "221.6x",
+      "speedup_vs_zoxide": "5.8x",
       "cdr_vs_zoxide": "0.0x"
     }
   },
   "jump_latency_us": {
     "n_dirs": 500,
-    "tilde_static": 0.25,
-    "tilde_dynamic": 35.39,
-    "cd_tilde": 542.74,
-    "jump_j": 653.39,
-    "cdr_dynamic": 4282.1,
-    "cdr_jump": 23117.31,
-    "ext_jump_floor": 1617.21,
-    "zoxide_jump": 8754.15,
+    "tilde_static": 0.7,
+    "tilde_dynamic": 81.32,
+    "cd_tilde": 1094.16,
+    "jump_j": 1157.27,
+    "cdr_dynamic": 5742.48,
+    "cdr_jump": 27200.66,
+    "ext_jump_floor": 2862.65,
+    "zoxide_jump": 12955.99,
     "external_baseline": "zoxide",
     "speedups_vs_external": {
-      "tilde_static": "35016.6x",
-      "tilde_dynamic": "247.4x",
-      "cd_tilde": "16.1x",
-      "jump_j": "13.4x"
+      "tilde_static": "18508.6x",
+      "tilde_dynamic": "159.3x",
+      "cd_tilde": "11.8x",
+      "jump_j": "11.2x"
     }
   },
   "info_efficiency": {
