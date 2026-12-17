@@ -213,6 +213,10 @@ def main() -> int:
                 'j sr && [[ $PWD == */SCRIPT.REPOS ]] && j cr znav && [[ $PWD == */CODE.REPOSITORIES/znav ]]',
             )
             run_step("znav_list_empty_PATH", "znav list >/dev/null")
+            run_step(
+                "znav_open_print_empty_PATH",
+                'znav open -p cr >/dev/null && znav open -p cr/znav >/dev/null && znav open -p --record cr >/dev/null',
+            )
             run_step("znav_explain_cr_empty_PATH", "znav explain cr >/dev/null")
             run_step("znav_stats_empty_PATH", "znav stats >/dev/null")
             run_step("znav_compact_atomic_empty_PATH", "znav compact")

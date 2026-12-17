@@ -18,6 +18,7 @@
   zmodload zsh/mathfunc
   zmodload zsh/parameter
   zmodload -i zsh/system 2>/dev/null || true
+  zmodload -i -F zsh/stat b:zstat 2>/dev/null || true
   zmodload -F zsh/files b:zf_mv b:zf_mkdir b:zf_rm b:zf_rmdir
 
   # Resolve plugin root and prepend functions/ to $fpath without forks or (%) nicechar mangling.
@@ -1072,10 +1073,30 @@ _znav_compact_impl() {
 
   local _lock="$ZNAV_DATA_DIR/compact.lock"
   if ! zf_mkdir -- "$_lock" 2>/dev/null; then
-    (( _opportunistic )) && return 0
-    # Reclaim stale lock if holder crashed; retry once
-    zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
-    zf_mkdir -- "$_lock" 2>/dev/null || return 0
+    if (( _opportunistic )); then
+      # Reclaim a stale lock left behind by a crashed shell if older than
+      # ZNAV_LOCK_STALE_SECONDS (default 60s), using zero-fork zstat + EPOCHSECONDS.
+      local _raw_stale=${ZNAV_LOCK_STALE_SECONDS:-60}
+      integer _stale_sec=60
+      [[ $_raw_stale == <-> ]] && _stale_sec=$(( 10#$_raw_stale ))
+      (( _stale_sec < 1 )) && _stale_sec=60
+      local -a _lock_st=()
+      if (( $+builtins[zstat] )) && zstat -A _lock_st +mtime -- "$_lock" 2>/dev/null; then
+        integer _lock_mtime=${_lock_st[1]:-0}
+        if (( _lock_mtime > 0 && (EPOCHSECONDS - _lock_mtime) >= _stale_sec )); then
+          zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
+          zf_mkdir -- "$_lock" 2>/dev/null || return 0
+        else
+          return 0
+        fi
+      else
+        return 0
+      fi
+    else
+      # Reclaim stale lock if holder crashed; retry once
+      zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
+      zf_mkdir -- "$_lock" 2>/dev/null || return 0
+    fi
   fi
 
   {
@@ -1579,6 +1600,7 @@ _znav_p10k_setup() {
       setopt extended_glob warn_create_global typeset_silent no_short_loops
       case ${1:-} in
         (-l|--list)    shift; znav list "$@" ;;
+        (-o|--open)    shift; znav open "$@" ;;
         (-s|--stats)   shift; znav stats "$@" ;;
         (-e|--explain) shift; znav explain "$@" ;;
         (-h|--help)    shift; znav help "$@" ;;

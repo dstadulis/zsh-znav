@@ -166,6 +166,200 @@ case $_subcmd in
     return $?
     ;;
 
+  (open|finder)
+    integer _open_print=0 _open_new_win=0 _open_record=1 _open_seed=1
+    while (( $# > 0 )); do
+      case $1 in
+        (-p|--print)      _open_print=1; _open_record=0; shift ;;
+        (-n|--new-window) _open_new_win=1; shift ;;
+        (--no-record)     _open_record=0; shift ;;
+        (--record)        _open_record=1; shift ;;
+        (--no-seed)       _open_seed=0; shift ;;
+        (--seed-home)     _open_seed=1; shift ;;
+        (-h|--help)
+          unfunction _znav_abbrev_home 2>/dev/null || true
+          builtin print -r -- "Usage: znav open [-p|--print] [-n|--new-window] [--no-record] [--no-seed] [query...]"
+          builtin print -r -- ""
+          builtin print -r -- "Resolve a directory via znav's bijection and open it in Finder (macOS) or xdg-open."
+          builtin print -r -- "Supports shortcodes (md, cr), subpaths (cr/zsh-znav, cr zsh-znav),"
+          builtin print -r -- "multi-token queries (code:repo, music dir), ~/paths, and auto-seeding \$HOME."
+          return 0
+          ;;
+        (--) shift; break ;;
+        (-*) break ;;
+        (*)  break ;;
+      esac
+    done
+
+    local _otarget=""
+    local -a _oargs=("$@")
+
+    # Trim empty single-arg query (e.g. blank GUI prompt) -> open $HOME
+    if (( ${#_oargs} == 1 )) && [[ -z ${_oargs[1]//[ $'\t'$'\r'$'\n']/} ]]; then
+      _oargs=()
+    fi
+
+    if (( ${#_oargs} == 0 )); then
+      if [[ -n ${HOME:-} && -d $HOME ]]; then
+        _znav_canon_path "$HOME" && _otarget=$REPLY
+      fi
+    elif (( ${#_oargs} == 1 )) && [[ ${_oargs[1]} == '~' || ${_oargs[1]} == '~/' ]]; then
+      if [[ -n ${HOME:-} && -d $HOME ]]; then
+        _znav_canon_path "$HOME" && _otarget=$REPLY
+      fi
+    else
+      # Expand leading ~/ for GUI inputs (which bypass shell tilde expansion).
+      # Quote "~/" so extended_glob never interprets '~' as the exclusion operator.
+      if (( ${#_oargs} == 1 )) && [[ ${_oargs[1]} == '~/'* && -n ${HOME:-} ]]; then
+        local _tilde_rest="${_oargs[1]#"~/"}"
+        local _tilde_path="$HOME/$_tilde_rest"
+        if [[ -d $_tilde_path ]]; then
+          _znav_canon_path "$_tilde_path" && _otarget=$REPLY
+        else
+          _oargs=("$_tilde_rest")
+        fi
+      fi
+
+      integer _opass=0
+      while [[ -z $_otarget ]] && (( _opass < 2 )); do
+        (( _opass++ ))
+
+        # 1. Subpath shorthand: `cr/zsh-znav` or `code:repo/subdir` (plus partial child match)
+        if (( ${#_oargs} == 1 )) && [[ ${_oargs[1]} == */* && ! -d ${_oargs[1]} ]]; then
+          local _ohead=${_oargs[1]%%/*} _orest=${_oargs[1]#*/}
+          if [[ -n $_ohead ]]; then
+            local -a _ohtoks=()
+            integer _ohcol=0
+            if [[ $_ohead == *:* ]]; then
+              _ohcol=1
+              _ohtoks=("${(@s.:.)_ohead}")
+            else
+              _ohtoks=("$_ohead")
+            fi
+            if _znav_resolve $_ohcol "${_ohtoks[@]}"; then
+              local _obase=$REPLY
+              if [[ -z $_orest ]]; then
+                _znav_canon_path "$_obase" && _otarget=$REPLY
+              elif [[ -d "$_obase/$_orest" ]]; then
+                _znav_canon_path "$_obase/$_orest" && _otarget=$REPLY
+              elif [[ $_orest != */* ]]; then
+                local _orest_l=${(L)_orest} _oc _ocn _oc_best=""
+                local -a _ocands=( "$_obase"/*(N-/) )
+                for _oc in "${_ocands[@]}"; do
+                  _ocn=${_oc:t}
+                  if [[ ${(L)_ocn} == "$_orest_l" ]]; then _oc_best=$_oc; break; fi
+                done
+                if [[ -z $_oc_best ]]; then
+                  for _oc in "${_ocands[@]}"; do
+                    _ocn=${_oc:t}
+                    if [[ ${(L)_ocn} == "$_orest_l"* ]]; then
+                      [[ -z $_oc_best || ${#_ocn} -lt ${#_oc_best:t} ]] && _oc_best=$_oc
+                    fi
+                  done
+                fi
+                if [[ -z $_oc_best ]]; then
+                  for _oc in "${_ocands[@]}"; do
+                    _ocn=${_oc:t}
+                    if [[ ${(L)_ocn} == *"$_orest_l"* ]]; then
+                      [[ -z $_oc_best || ${#_ocn} -lt ${#_oc_best:t} ]] && _oc_best=$_oc
+                    fi
+                  done
+                fi
+                [[ -n $_oc_best && -d $_oc_best ]] && _znav_canon_path "$_oc_best" && _otarget=$REPLY
+              fi
+            fi
+          fi
+        fi
+
+        # 2. Multi-arg exact shortcode + relative subpath: `cr zsh-znav` -> ~cr/zsh-znav
+        if [[ -z $_otarget ]] && (( ${#_oargs} >= 2 )); then
+          local _oc1=${_oargs[1]} _oc1l=${(L)_oargs[1]} _od0="" _orel=${(j:/:)_oargs[2,-1]}
+          _znav_ensure_full_bijection
+          _od0=${_ZNAV_CODE2DIR[$_oc1]:-${_ZNAV_CODE2DIR[$_oc1l]:-}}
+          if [[ -n $_od0 && -d $_od0 && -d "$_od0/$_orel" ]]; then
+            _znav_canon_path "$_od0/$_orel" && _otarget=$REPLY
+          fi
+        fi
+
+        # 3. Formal resolve(Q) over bijection and ranked ordered substrings
+        if [[ -z $_otarget ]]; then
+          if (( ${#_oargs} == 1 )) && [[ ${_oargs[1]} == *:* && ! -d ${_oargs[1]} ]]; then
+            local -a _octoks=("${(@s.:.)_oargs[1]}")
+            if _znav_resolve 1 "${_octoks[@]}"; then
+              _otarget=$REPLY
+            fi
+          elif _znav_resolve 0 "${_oargs[@]}"; then
+            _otarget=$REPLY
+          fi
+        fi
+
+        # 4. Fallback multi-arg primary query + relative subpath
+        if [[ -z $_otarget ]] && (( ${#_oargs} >= 2 )); then
+          local _orel2=${(j:/:)_oargs[2,-1]}
+          if _znav_resolve 0 "${_oargs[1]}" && [[ -d "$REPLY/$_orel2" ]]; then
+            _znav_canon_path "$REPLY/$_orel2" && _otarget=$REPLY
+          fi
+        fi
+
+        # 5. Fallback literal filesystem directory
+        if [[ -z $_otarget ]] && (( ${#_oargs} == 1 )) && [[ -d ${_oargs[1]} ]]; then
+          _znav_canon_path "${_oargs[1]}" && _otarget=$REPLY
+        fi
+
+        # 6. Auto-seed unseen $HOME depth-1 subdirectories (e.g. folders newly created in Finder)
+        if [[ -z $_otarget ]] && (( _opass == 1 && _open_seed )) && [[ -n ${HOME:-} && -d $HOME ]]; then
+          _znav_seed_roots "$HOME"
+          (( REPLY > 0 )) || break
+        else
+          break
+        fi
+      done
+    fi
+
+    unfunction _znav_abbrev_home 2>/dev/null || true
+    if [[ -z $_otarget || ! -d $_otarget ]]; then
+      _znav_sanitize_display "$*"
+      builtin print -u2 -r -- "znav open: no matching directory for: $REPLY"
+      return 1
+    fi
+
+    if (( _open_record )); then
+      _znav_now
+      float -E 17 _ots=$REPLY
+      _znav_lse_fold_score "$_otarget" "$_ots"
+      _znav_sync_visit "$_otarget"
+      _znav_update_pwd_code
+      _znav_wal_append V "$_ots" "$_otarget"
+    fi
+
+    if (( _open_print )); then
+      builtin print -r -- "$_otarget"
+      return 0
+    fi
+
+    if [[ ${OSTYPE:-} == darwin* ]]; then
+      if (( _open_new_win )); then
+        /usr/bin/osascript \
+          -e 'on run argv' \
+          -e 'tell application "Finder"' \
+          -e 'make new Finder window to POSIX file (item 1 of argv)' \
+          -e 'activate' \
+          -e 'end tell' \
+          -e 'end run' \
+          -- "$_otarget" >/dev/null
+        return $?
+      fi
+      /usr/bin/open -a Finder -- "$_otarget"
+      return $?
+    elif (( $+commands[xdg-open] )); then
+      command xdg-open -- "$_otarget" >/dev/null 2>&1 &!
+      return 0
+    else
+      builtin print -u2 -r -- "znav open: unsupported OS (use 'znav open -p' to print path)"
+      return 1
+    fi
+    ;;
+
   (query|resolve)
     integer _colon=0
     while (( $# > 0 )); do
@@ -665,6 +859,7 @@ case $_subcmd in
     builtin print -r -- ""
     builtin print -r -- "Subcommands:"
     builtin print -r -- "  jump [-p] <tokens...>   Jump to highest-ranked matching directory (alias: ${ZNAV_CMD:-j})"
+    builtin print -r -- "  open [-p|-n] [tokens..] Resolve directory (auto-seeding \$HOME) & open in Finder"
     builtin print -r -- "  query [--colon] <toks>  Print resolved directory path without changing PWD"
     builtin print -r -- "  list [-n K] [--tsv]     Display ranked directories, ~codes, Λ scores & probabilities"
     builtin print -r -- "  explain [code|dir]      Inspect K(d) candidate lattice, tie-breakers & collisions"
