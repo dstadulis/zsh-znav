@@ -3387,6 +3387,132 @@ PYEOF
 }
 
 # ==============================================================================
+# SUITE 17: Stale WAL Lock Reclamation, `znav open` & macOS Global Shortcut HUD
+# ==============================================================================
+print -r -- "\n--- Suite 17: Stale WAL Lock Reclamation, znav open & macOS Global Shortcut ---"
+() {
+  local s17="$SANDBOX_ROOT/suite17"
+  local s17_home="$s17/home"
+  local s17_data="$s17/data"
+  zf_mkdir -p "$s17_home/CODE.REPOSITORIES/zsh-znav" "$s17_home/Music" "$s17_data"
+  local exp_h=${s17_home:A}
+
+  # 17a. Stale compact.lock reclamation in opportunistic compaction
+  local lock_out
+  lock_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s17_data" ZNAV_AUTO_SEED=1 ZNAV_LOCK_STALE_SECONDS=2 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 11
+      cd "$HOME/CODE.REPOSITORIES" || exit 12
+      znav compact || exit 13
+      cd "$HOME/Music" || exit 14
+      # Fresh lock: opportunistic compaction must NOT reclaim it
+      zf_mkdir -- "$ZNAV_DATA_DIR/compact.lock" || exit 15
+      _znav_compact_impl 1
+      [[ -d "$ZNAV_DATA_DIR/compact.lock" && -f "$ZNAV_DATA_DIR/wal.log" ]] || { print -r -- "FRESH_LOCK_BROKEN"; exit 16; }
+      print -r -- "FRESH_LOCK_RESPECTED"
+    ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 17a fresh compact.lock test exited 0"
+  [[ $lock_out == *"FRESH_LOCK_RESPECTED"* ]] \
+    && pass "Opportunistic compaction respects active (fresh) compact.lock" \
+    || fail "Suite 17a fresh lock output: $lock_out"
+
+  # Backdate compact.lock mtime by 120s and verify opportunistic compaction reclaims it
+  /usr/bin/touch -A -000200 "$s17_data/compact.lock"
+  local stale_out
+  stale_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s17_data" ZNAV_AUTO_SEED=0 ZNAV_LOCK_STALE_SECONDS=60 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 21
+      _znav_compact_impl 1
+      [[ ! -d "$ZNAV_DATA_DIR/compact.lock" && ! -f "$ZNAV_DATA_DIR/wal.log" && -s "$ZNAV_DATA_DIR/db.tsv" ]] || {
+        print -r -- "STALE_LOCK_NOT_RECLAIMED"
+        exit 22
+      }
+      print -r -- "STALE_LOCK_RECLAIMED"
+    ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 17a stale compact.lock reclamation exited 0"
+  [[ $stale_out == *"STALE_LOCK_RECLAIMED"* ]] \
+    && pass "Opportunistic compaction reclaims stale compact.lock (>60s) and compacts WAL cleanly" \
+    || fail "Suite 17a stale lock output: $stale_out"
+
+  # 17b. `znav open -p` auto-seeding newly created ~/MUSIC.DIRECTORIES, subpaths, tilde, visit recording & injection safety
+  zf_mkdir -p "$s17_home/MUSIC.DIRECTORIES/Jazz"
+  local pwn_marker="$s17/pwn_open_should_not_exist"
+  local open_out
+  open_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s17_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 31
+      # MUSIC.DIRECTORIES created AFTER initial DB: `znav open -p md` auto-seeds $HOME and resolves it!
+      local r_md r_sub r_part r_tilde r_home r_mj
+      r_md=$(znav open -p md) || exit 32
+      [[ $r_md == "$HOME/MUSIC.DIRECTORIES" ]] || { print -r -- "BAD_MD:$r_md"; exit 33; }
+      r_sub=$(j -o -p cr/zsh-znav) || exit 34
+      [[ $r_sub == "$HOME/CODE.REPOSITORIES/zsh-znav" ]] || { print -r -- "BAD_SUB:$r_sub"; exit 35; }
+      r_part=$(znav open -p cr/znav) || exit 36
+      [[ $r_part == "$HOME/CODE.REPOSITORIES/zsh-znav" ]] || { print -r -- "BAD_PART:$r_part"; exit 37; }
+      r_mj=$(znav open -p md/j) || exit 38
+      [[ $r_mj == "$HOME/MUSIC.DIRECTORIES/Jazz" ]] || { print -r -- "BAD_MJ:$r_mj"; exit 39; }
+      r_tilde=$(znav open -p "~/MUSIC.DIRECTORIES") || exit 40
+      [[ $r_tilde == "$HOME/MUSIC.DIRECTORIES" ]] || { print -r -- "BAD_TILDE:$r_tilde"; exit 41; }
+      r_home=$(znav open -p "") || exit 42
+      [[ $r_home == "$HOME" ]] || { print -r -- "BAD_HOME:$r_home"; exit 43; }
+      # --record appends V line to WAL
+      znav open -p --record md >/dev/null || exit 44
+      [[ -f "$ZNAV_DATA_DIR/wal.log" ]] || exit 45
+      # Adversarial query must never execute shell payload
+      znav open -p "\$(touch $2)" >/dev/null 2>&1 || true
+      [[ ! -e "$2" ]] || exit 46
+      print -r -- "ZNAV_OPEN_OK"
+    ' _ "$PLUGIN_FILE" "$pwn_marker" 2>&1)
+  assert_true $? "Suite 17b znav open resolution & security test exited 0"
+  [[ $open_out == *"ZNAV_OPEN_OK"* && ! -e "$pwn_marker" ]] \
+    && pass "znav open resolves auto-seeded md, cr/znav, md/j, ~/paths, records WAL visits & blocks injection" \
+    || fail "Suite 17b znav open output: $open_out"
+
+  # 17c. macOS installer/uninstaller dry-run & Swift HUD headless verification (when on macOS with swiftc)
+  if [[ ${OSTYPE:-} == darwin* && -f "$REPO_ROOT/macos/znav-finder.swift" ]]; then
+    "$REPO_ROOT/macos/install-macos-shortcut.sh" --dry-run --hotkey opt+cmd+g >/dev/null 2>&1
+    assert_true $? "macos/install-macos-shortcut.sh --dry-run exited 0"
+    "$REPO_ROOT/macos/uninstall-macos-shortcut.sh" --dry-run >/dev/null 2>&1
+    assert_true $? "macos/uninstall-macos-shortcut.sh --dry-run exited 0"
+
+    if (( $+commands[swiftc] )); then
+      local s17_inst_home="$s17/inst_home"
+      local s17_bin_dir="$s17/bin"
+      local s17_bin="$s17_bin_dir/znav-finder"
+      zf_mkdir -p "$s17_inst_home" "$s17_bin_dir"
+      if HOME="$s17_inst_home" "$REPO_ROOT/macos/install-macos-shortcut.sh" --no-load --bin-dir "$s17_bin_dir" --hotkey opt+cmd+g >"$s17/inst.out" 2>"$s17/swift.err"; then
+        pass "macos/install-macos-shortcut.sh --no-load built binary & validated LaunchAgent plist"
+        [[ -s "$s17_bin" && -x "$s17_bin" ]] && pass "Installed znav-finder binary is non-empty and executable" || fail "Installed znav-finder binary missing or empty"
+        [[ -f "$s17_inst_home/Library/LaunchAgents/io.github.dstadulis.zsh-znav.finder.plist" ]] \
+          && pass "LaunchAgent plist generated and passed plutil -lint" \
+          || fail "LaunchAgent plist missing"
+        local g1 r_hud_md r_hud_sub
+        g1=$("$s17_bin" --hotkey opt+cmd+g --check-hotkey)
+        assert_eq "$g1" "⌥⌘G" "znav-finder parses opt+cmd+g hotkey to ⌥⌘G"
+        if "$s17_bin" --hotkey invalid_key_only --check-hotkey >/dev/null 2>&1; then
+          fail "znav-finder accepted invalid hotkey spec without modifier"
+        else
+          pass "znav-finder rejects invalid hotkey spec"
+        fi
+        r_hud_md=$(HOME="$exp_h" ZNAV_DATA_DIR="$s17_data" "$s17_bin" --plugin "$PLUGIN_FILE" --resolve md)
+        assert_eq "$r_hud_md" "$exp_h/MUSIC.DIRECTORIES" "znav-finder --resolve md resolves ~/MUSIC.DIRECTORIES"
+        r_hud_sub=$(HOME="$exp_h" ZNAV_DATA_DIR="$s17_data" "$s17_bin" --plugin "$PLUGIN_FILE" --resolve cr/znav)
+        assert_eq "$r_hud_sub" "$exp_h/CODE.REPOSITORIES/zsh-znav" "znav-finder --resolve cr/znav resolves subpath"
+        HOME="$s17_inst_home" "$REPO_ROOT/macos/uninstall-macos-shortcut.sh" --no-unload --bin-dir "$s17_bin_dir" >/dev/null 2>&1 || true
+        [[ ! -e "$s17_bin" && ! -e "$s17_inst_home/Library/LaunchAgents/io.github.dstadulis.zsh-znav.finder.plist" ]] \
+          && pass "macos/uninstall-macos-shortcut.sh cleanly removed binary and LaunchAgent plist" \
+          || fail "uninstall-macos-shortcut.sh left files behind"
+      else
+        fail "macos/install-macos-shortcut.sh --no-load failed: $(<"$s17/swift.err")"
+      fi
+    fi
+  fi
+}
+
+# ==============================================================================
 # HOST UNTOUCHED INVARIANT CHECK
 # ==============================================================================
 print -r -- "\n--- Host Safety Invariant Check ---"
