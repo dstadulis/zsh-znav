@@ -32,6 +32,13 @@ if [[ ${1:-} == init ]]; then
   return 0
 fi
 
+# Capture caller shell options BEFORE `emulate -L zsh` (which resets AUTO_CD & CDABLE_VARS).
+# Safe under ksh_arrays, nounset, err_exit, sh_word_split, and no_aliases.
+local _znav_caller_autocd=off _znav_caller_cdablevars=off _znav_caller_interactive=off
+if [[ -o autocd ]]; then _znav_caller_autocd=on; fi
+if [[ -o cdablevars ]]; then _znav_caller_cdablevars=on; fi
+if [[ -o interactive ]]; then _znav_caller_interactive=on; fi
+
 emulate -L zsh
 setopt extended_glob warn_create_global typeset_silent no_short_loops
 
@@ -853,6 +860,1139 @@ case $_subcmd in
     return $_zc_rc
     ;;
 
+  (doctor)
+    # Strictly read-only, zero-fork diagnostics across environment, modules, storage, runtime, and macOS shortcut.
+    # Shadow REPLY/reply locally so helper calls never mutate caller globals.
+    local REPLY=""
+    local -a reply=()
+    integer _doc_quiet=0 _doc_json=0 _doc_rc=0
+    {
+      while (( $# > 0 )); do
+        case $1 in
+          (-q|--quiet) _doc_quiet=1; shift ;;
+          (--json)     _doc_json=1; shift ;;
+          (-h|--help)
+            builtin print -r -- "Usage: znav doctor [-q|--quiet] [--json] [-h|--help]"
+            builtin print -r -- ""
+            builtin print -r -- "Run strictly read-only, zero-fork diagnostics across environment, Zsh modules,"
+            builtin print -r -- "storage hygiene, runtime hooks/bijection/P10k, bytecode freshness, and macOS shortcut."
+            builtin print -r -- ""
+            builtin print -r -- "Options:"
+            builtin print -r -- "  -q, --quiet   Show only warnings and failures (silent when healthy)"
+            builtin print -r -- "  --json        Emit a single RFC 8259 JSON report object"
+            builtin print -r -- "  -h, --help    Display this help message"
+            builtin print -r -- ""
+            builtin print -r -- "Exit codes:"
+            builtin print -r -- "  0  Healthy (0 failures, 0 warnings)"
+            builtin print -r -- "  2  Warnings only (0 failures, >=1 warning)"
+            builtin print -r -- "  1  One or more failures (or invalid arguments)"
+            builtin print -r -- ""
+            builtin print -r -- "Guarantees: strictly read-only (never creates ZNAV_DATA_DIR, acquires locks, or"
+            builtin print -r -- "mutates DB/WAL/nameddirs/globals) and zero-fork (PATH=\"\" safe)."
+            _doc_rc=0
+            return 0
+            ;;
+          (--)
+            shift
+            break
+            ;;
+          (*)
+            _znav_sanitize_display "$1"
+            builtin print -u2 -r -- "znav doctor: unknown option '$REPLY' (run 'znav doctor --help')"
+            _doc_rc=1
+            return 1
+            ;;
+        esac
+      done
+      if (( $# > 0 )); then
+        _znav_sanitize_display "$1"
+        builtin print -u2 -r -- "znav doctor: unexpected argument '$REPLY' (run 'znav doctor --help')"
+        _doc_rc=1
+        return 1
+      fi
+
+      local -a _doc_ids=() _doc_groups=() _doc_statuses=() _doc_msgs=() _doc_rems=()
+      integer _doc_pass=0 _doc_warn=0 _doc_fail=0 _doc_info=0
+      integer _scan_total=0 _scan_valid=0 _scan_bad=0 _scan_ok=0
+
+      _znav_doctor_add() {
+        emulate -L zsh
+        setopt extended_glob warn_create_global typeset_silent no_short_loops
+        _doc_ids+=("$1")
+        _doc_groups+=("$2")
+        _doc_statuses+=("$3")
+        _doc_msgs+=("$4")
+        _doc_rems+=("${5:-}")
+        case $3 in
+          (pass) (( _doc_pass++ )) ;;
+          (warn) (( _doc_warn++ )) ;;
+          (fail) (( _doc_fail++ )) ;;
+          (info) (( _doc_info++ )) ;;
+        esac
+      }
+
+      _znav_doctor_json_escape() {
+        emulate -L zsh
+        setopt extended_glob warn_create_global typeset_silent no_short_loops no_multibyte
+        local LC_ALL=C
+        local _s=$1
+        if [[ $_s != *[$'\x00'-$'\x1f']* && $_s != *\"* && $_s != *\\* ]]; then
+          REPLY=$_s
+          return 0
+        fi
+        local _out="" _ch _hex
+        integer _i=1 _n=${#_s} _b
+        while (( _i <= _n )); do
+          _ch=${_s[_i]}
+          (( _b = #_ch & 255 ))
+          if (( _b == 0x22 )); then
+            _out+='\"'
+          elif (( _b == 0x5C )); then
+            _out+='\\'
+          elif (( _b == 0x08 )); then
+            _out+='\b'
+          elif (( _b == 0x0C )); then
+            _out+='\f'
+          elif (( _b == 0x0A )); then
+            _out+='\n'
+          elif (( _b == 0x0D )); then
+            _out+='\r'
+          elif (( _b == 0x09 )); then
+            _out+='\t'
+          elif (( _b < 0x20 )); then
+            builtin printf -v _hex '\\u00%02x' $_b
+            _out+=$_hex
+          else
+            _out+=$_ch
+          fi
+          (( _i++ ))
+        done
+        REPLY=$_out
+      }
+
+      _znav_doctor_scan_records() {
+        emulate -L zsh
+        setopt extended_glob warn_create_global typeset_silent no_short_loops no_multibyte
+        local LC_ALL=C
+        local _f=$1
+        _scan_total=0
+        _scan_valid=0
+        _scan_bad=0
+        _scan_ok=0
+        if [[ ! -f "$_f" || -L "$_f" || ! -r "$_f" ]]; then
+          return 1
+        fi
+        integer _lines=0 _valid=0
+        local _kind _ts_s _qpath _d
+        float -E 17 _val
+        if ! {
+          while IFS=$' \t' read -r _kind _ts_s _qpath || [[ -n $_kind ]]; do
+            [[ -z $_kind || $_kind == \#* ]] && continue
+            (( _lines++ ))
+            [[ -z $_qpath ]] && continue
+            _znav_unquote_path "$_qpath"
+            _d=$REPLY
+            [[ -z $_d ]] && continue
+            case $_kind in
+              (S|I|V)
+                [[ $_ts_s == ([+-]|)(<->|<->.<->|<->.|.<->)([eE]([+-]|)<->|) ]] || continue
+                (( _val = _ts_s, 1 )) || continue
+                (( _val > -1.7e308 && _val < 1.7e308 )) || continue
+                (( _valid++ ))
+                ;;
+              (D)
+                (( _valid++ ))
+                ;;
+            esac
+          done
+          true
+        } < "$_f" 2>/dev/null; then
+          return 1
+        fi
+        _scan_total=$_lines
+        _scan_valid=$_valid
+        (( _scan_bad = _lines - _valid ))
+        _scan_ok=1
+        return 0
+      }
+
+      # -----------------------------------------------------------------------
+      # Group 1: environment
+      # -----------------------------------------------------------------------
+      integer _data_dir_valid_abs=0
+      if [[ -z ${ZNAV_DATA_DIR:-} ]]; then
+        _znav_doctor_add xdg_data_home environment fail \
+          "ZNAV_DATA_DIR is unset or empty" \
+          'Set ZNAV_DATA_DIR to an absolute path (e.g. export ZNAV_DATA_DIR="$HOME/.local/share/znav") and reload znav'
+      elif [[ $ZNAV_DATA_DIR != /* ]]; then
+        _znav_doctor_add xdg_data_home environment fail \
+          "ZNAV_DATA_DIR is a relative path: $ZNAV_DATA_DIR" \
+          "Set ZNAV_DATA_DIR to an absolute path starting with '/' and reload znav"
+      else
+        _data_dir_valid_abs=1
+        if [[ -n ${XDG_DATA_HOME:-} && $XDG_DATA_HOME != /* ]]; then
+          _znav_doctor_add xdg_data_home environment warn \
+            "XDG_DATA_HOME is non-empty and relative ('$XDG_DATA_HOME'); ignored per XDG Base Directory Spec v0.8 (using ZNAV_DATA_DIR=$ZNAV_DATA_DIR)" \
+            'Export an absolute XDG_DATA_HOME (e.g. export XDG_DATA_HOME="$HOME/.local/share") or unset XDG_DATA_HOME'
+        else
+          _znav_doctor_add xdg_data_home environment pass \
+            "ZNAV_DATA_DIR=$ZNAV_DATA_DIR (XDG_DATA_HOME valid or unset)"
+        fi
+      fi
+
+      integer _storage_accessible=0
+      if (( !_data_dir_valid_abs )); then
+        _znav_doctor_add data_dir_hygiene environment fail \
+          "Cannot inspect ZNAV_DATA_DIR because it is unset or relative" \
+          'Configure ZNAV_DATA_DIR to an absolute 0700 directory path'
+      elif [[ ! -e $ZNAV_DATA_DIR && ! -L $ZNAV_DATA_DIR ]]; then
+        _znav_doctor_add data_dir_hygiene environment info \
+          "ZNAV_DATA_DIR does not exist yet: $ZNAV_DATA_DIR (created lazily on first write)"
+      elif [[ ! -d $ZNAV_DATA_DIR ]]; then
+        _znav_doctor_add data_dir_hygiene environment fail \
+          "ZNAV_DATA_DIR exists but is not a directory: $ZNAV_DATA_DIR" \
+          "Move or remove the non-directory path at $ZNAV_DATA_DIR or point ZNAV_DATA_DIR to a private 0700 directory"
+      else
+        local -a _dd_fails=() _dd_warns=()
+        integer _dd_is_sym=0 _dd_uid=-1 _dd_mraw=0 _dd_perm=0
+        local _dd_oct="unknown"
+        [[ -L $ZNAV_DATA_DIR ]] && _dd_is_sym=1
+        if [[ ! -r $ZNAV_DATA_DIR || ! -w $ZNAV_DATA_DIR || ! -x $ZNAV_DATA_DIR ]]; then
+          _dd_fails+=("not readable/writable/searchable by current user")
+        fi
+        if [[ -r $ZNAV_DATA_DIR && -x $ZNAV_DATA_DIR ]]; then
+          _storage_accessible=1
+        fi
+        if (( $+builtins[zstat] )); then
+          local -A _dd_st=()
+          if zstat -H _dd_st -- "$ZNAV_DATA_DIR" 2>/dev/null; then
+            _dd_uid=${_dd_st[uid]:--1}
+            _dd_mraw=${_dd_st[mode]:-0}
+            (( _dd_perm = _dd_mraw & 8#7777 ))
+            builtin printf -v _dd_oct '%04o' $_dd_perm
+            if (( _dd_uid >= 0 && _dd_uid != EUID )); then
+              _dd_fails+=("owner uid=${_dd_uid} != EUID=${EUID}")
+            fi
+            if (( (_dd_perm & 8#0002) != 0 )); then
+              _dd_fails+=("world-writable mode ${_dd_oct}")
+            elif (( (_dd_perm & 8#0077) != 0 )); then
+              _dd_warns+=("permissive mode ${_dd_oct} (group/other accessible)")
+            fi
+          fi
+          if (( _dd_is_sym )); then
+            local -A _dd_lst=()
+            if zstat -L -H _dd_lst -- "$ZNAV_DATA_DIR" 2>/dev/null; then
+              integer _dd_luid=${_dd_lst[uid]:--1}
+              if (( _dd_luid >= 0 && _dd_luid != EUID )); then
+                _dd_fails+=("symlink owner uid=${_dd_luid} != EUID=${EUID}")
+              fi
+            fi
+          fi
+        fi
+        (( _dd_is_sym )) && _dd_warns+=("is a symlink")
+        if (( ${#_dd_fails} > 0 )); then
+          _znav_doctor_add data_dir_hygiene environment fail \
+            "ZNAV_DATA_DIR ($ZNAV_DATA_DIR): ${(j:; :)_dd_fails}" \
+            "Fix ownership/permissions: chmod 0700 -- ${(q)ZNAV_DATA_DIR}"
+        elif (( ${#_dd_warns} > 0 )); then
+          _znav_doctor_add data_dir_hygiene environment warn \
+            "ZNAV_DATA_DIR ($ZNAV_DATA_DIR): ${(j:; :)_dd_warns}" \
+            "Restrict permissions (and replace symlink if any): chmod 0700 -- ${(q)ZNAV_DATA_DIR}"
+        else
+          _znav_doctor_add data_dir_hygiene environment pass \
+            "ZNAV_DATA_DIR=$ZNAV_DATA_DIR (owner=${EUID}, mode=${_dd_oct})"
+        fi
+      fi
+
+      local -a _cfg_warns=()
+      local _v_hl=${ZNAV_HALF_LIFE-259200.0}
+      if [[ -z $_v_hl || $_v_hl != ([+-]|)(<->|<->.<->|<->.|.<->)([eE]([+-]|)<->|) ]]; then
+        _cfg_warns+=("ZNAV_HALF_LIFE='${_v_hl}' (must be positive finite number)")
+      else
+        float -E 17 _hl_chk=0.0
+        if ! (( _hl_chk = _v_hl, 1 )) 2>/dev/null || (( ! (_hl_chk > 0.0 && _hl_chk < 1.7e308) )); then
+          _cfg_warns+=("ZNAV_HALF_LIFE='${_v_hl}' (must be > 0 and finite)")
+        fi
+      fi
+
+      local _v_max=${ZNAV_MAX_NAMEDDIRS-256}
+      integer _eff_max_nd=256
+      if [[ -z $_v_max || $_v_max != ([+-]|)<-> ]]; then
+        _cfg_warns+=("ZNAV_MAX_NAMEDDIRS='${_v_max}' (must be non-negative integer)")
+      else
+        integer _max_chk=0
+        if ! (( _max_chk = 10#${_v_max#[+-]}, 1 )) 2>/dev/null; then
+          _cfg_warns+=("ZNAV_MAX_NAMEDDIRS='${_v_max}' (must be non-negative integer)")
+          _eff_max_nd=256
+        elif [[ $_v_max == -* ]] && (( _max_chk > 0 )); then
+          _cfg_warns+=("ZNAV_MAX_NAMEDDIRS='${_v_max}' (must be >= 0)")
+          _eff_max_nd=0
+        else
+          _eff_max_nd=$_max_chk
+        fi
+      fi
+
+      local _v_p10k=${ZNAV_P10K_PROMPT-both}
+      if [[ $_v_p10k != (both|shortcode|path|off) ]]; then
+        _cfg_warns+=("ZNAV_P10K_PROMPT='${_v_p10k}' (expected both|shortcode|path|off)")
+      fi
+
+      local _v_pdyn=${ZNAV_PROMPT_DYNAMIC-0}
+      if [[ $_v_pdyn != (0|1|fallback|never|none) ]]; then
+        _cfg_warns+=("ZNAV_PROMPT_DYNAMIC='${_v_pdyn}' (expected 0|1|fallback|never|none)")
+      fi
+
+      local _v_stale=${ZNAV_LOCK_STALE_SECONDS-60}
+      integer _cfg_stale_sec=60
+      if [[ -z $_v_stale || $_v_stale != <-> ]]; then
+        _cfg_warns+=("ZNAV_LOCK_STALE_SECONDS='${_v_stale}' (must be integer >= 1)")
+      else
+        integer _st_chk=0
+        if ! (( _st_chk = 10#$_v_stale, 1 )) 2>/dev/null || (( _st_chk < 1 )); then
+          _cfg_warns+=("ZNAV_LOCK_STALE_SECONDS='${_v_stale}' (must be >= 1)")
+        else
+          _cfg_stale_sec=$_st_chk
+        fi
+      fi
+
+      if (( ${#_cfg_warns} > 0 )); then
+        _znav_doctor_add config_params environment warn \
+          "Invalid configuration parameter(s): ${(j:; :)_cfg_warns}" \
+          "Fix invalid ZNAV_* variables in ~/.zshrc (e.g. ZNAV_HALF_LIFE=259200.0, ZNAV_MAX_NAMEDDIRS=256, ZNAV_P10K_PROMPT=both, ZNAV_PROMPT_DYNAMIC=0, ZNAV_LOCK_STALE_SECONDS=60)"
+      else
+        _znav_doctor_add config_params environment pass \
+          "Configuration parameters valid (HALF_LIFE=${_v_hl}, MAX_NAMEDDIRS=${_v_max}, P10K_PROMPT=${_v_p10k}, PROMPT_DYNAMIC=${_v_pdyn}, LOCK_STALE_SECONDS=${_cfg_stale_sec})"
+      fi
+
+      # -----------------------------------------------------------------------
+      # Group 2: modules
+      # -----------------------------------------------------------------------
+      local -a _mod_missing=() _mod_degraded=()
+      local _mod_name
+      if (( $+modules )); then
+        for _mod_name in zsh/datetime zsh/mathfunc zsh/parameter zsh/files; do
+          [[ ${modules[$_mod_name]:-} == loaded ]] || _mod_missing+=("$_mod_name")
+        done
+      else
+        _mod_missing+=("zsh/parameter")
+      fi
+      if ! { (( $+builtins[zsystem] )) && zsystem supports flock 2>/dev/null; }; then
+        _mod_degraded+=("zsh/system:flock")
+      fi
+      (( $+builtins[sysopen] )) || _mod_degraded+=("zsh/system:sysopen")
+      (( $+builtins[zstat] )) || _mod_degraded+=("zsh/stat:zstat")
+
+      if (( ${#_mod_missing} > 0 )); then
+        _znav_doctor_add zsh_modules modules fail \
+          "Required Zsh module(s) not loaded: ${(j:, :)_mod_missing}" \
+          "Re-source znav.plugin.zsh in a Zsh build providing zsh/datetime, zsh/mathfunc, zsh/parameter, and zsh/files"
+      elif (( ${#_mod_degraded} > 0 )); then
+        _znav_doctor_add zsh_modules modules warn \
+          "Optional compaction hardening unavailable: ${(j:, :)_mod_degraded}" \
+          "Use a Zsh build with zsh/system (flock, sysopen) and zsh/stat (zstat) for full multi-shell compaction safety"
+      else
+        _znav_doctor_add zsh_modules modules pass \
+          "Required modules (datetime, mathfunc, parameter, files) and hardening builtins (flock, sysopen, zstat) loaded"
+      fi
+
+      local -a _shadowed_core=()
+      local _cb
+      for _cb in mv rm mkdir rmdir ln chmod chown stat; do
+        if (( $+builtins[$_cb] )); then
+          _shadowed_core+=("$_cb")
+        fi
+      done
+      if (( ${#_shadowed_core} > 0 )); then
+        _znav_doctor_add builtin_hygiene modules fail \
+          "Coreutil command(s) shadowed by Zsh builtins: ${(j:, :)_shadowed_core}" \
+          "Load zsh/files and zsh/stat selectively (zmodload -F zsh/files b:zf_mv ...; zmodload -F zsh/stat b:zstat)"
+      else
+        _znav_doctor_add builtin_hygiene modules pass \
+          "No coreutil commands (mv, rm, mkdir, rmdir, ln, chmod, chown, stat) shadowed by Zsh builtins"
+      fi
+
+      # -----------------------------------------------------------------------
+      # Group 3: storage
+      # -----------------------------------------------------------------------
+      if (( !_storage_accessible )); then
+        _znav_doctor_add storage_state storage info \
+          "Storage checks skipped: ZNAV_DATA_DIR is absent or inaccessible"
+      else
+        # Check 6: state_symlinks_and_perms
+        local -a _sp_candidates=(
+          "$ZNAV_DATA_DIR/db.tsv"
+          "$ZNAV_DATA_DIR/db.tsv.bak"
+          "$ZNAV_DATA_DIR/wal.log"
+          "$ZNAV_DATA_DIR/compact.flock"
+          "$ZNAV_DATA_DIR/compact.lock"
+          "$ZNAV_DATA_DIR"/wal.compacting(N)
+          "$ZNAV_DATA_DIR"/wal.compacting.*(N)
+          "$ZNAV_DATA_DIR"/db.tsv.tmp.*(N)
+          "$ZNAV_DATA_DIR"/db.tsv.bak.tmp.*(N)
+          "$ZNAV_DATA_DIR"/compact.lock.reclaim.*(N)
+        )
+        local -a _sp_fails=() _sp_warns=()
+        integer _sp_checked=0
+        local _sp
+        for _sp in "${_sp_candidates[@]}"; do
+          [[ -e $_sp || -L $_sp ]] || continue
+          (( _sp_checked++ ))
+          if [[ -L $_sp ]]; then
+            _sp_fails+=("${_sp:t} (symlink)")
+            continue
+          fi
+          if (( $+builtins[zstat] )); then
+            local -A _sp_st=()
+            if zstat -L -H _sp_st -- "$_sp" 2>/dev/null; then
+              integer _sp_uid=${_sp_st[uid]:--1} _sp_mraw=${_sp_st[mode]:-0} _sp_perm=0
+              (( _sp_perm = _sp_mraw & 8#7777 ))
+              local _sp_oct
+              builtin printf -v _sp_oct '%04o' $_sp_perm
+              if (( _sp_uid >= 0 && _sp_uid != EUID )); then
+                _sp_fails+=("${_sp:t} (owner uid=${_sp_uid} != EUID=${EUID})")
+              fi
+              if [[ -f $_sp ]]; then
+                if (( (_sp_perm & 8#0002) != 0 )); then
+                  _sp_fails+=("${_sp:t} (world-writable mode ${_sp_oct})")
+                elif (( (_sp_perm & 8#0020) != 0 )); then
+                  _sp_warns+=("${_sp:t} (group-writable mode ${_sp_oct})")
+                fi
+              fi
+            fi
+          fi
+        done
+        if (( ${#_sp_fails} > 0 )); then
+          _znav_doctor_add state_symlinks_and_perms storage fail \
+            "Unsafe state artifact(s) in $ZNAV_DATA_DIR: ${(j:, :)_sp_fails}" \
+            "Remove symlinks or repair ownership/permissions (chmod 0600 on state files) in $ZNAV_DATA_DIR"
+        elif (( ${#_sp_warns} > 0 )); then
+          _znav_doctor_add state_symlinks_and_perms storage warn \
+            "Group-writable state file(s) in $ZNAV_DATA_DIR: ${(j:, :)_sp_warns}" \
+            "Tighten file permissions to 0600 in $ZNAV_DATA_DIR"
+        else
+          _znav_doctor_add state_symlinks_and_perms storage pass \
+            "Checked ${_sp_checked} state artifact(s): no symlinks, owner=${EUID}, safe permissions"
+        fi
+
+        # Check 7: db_snapshot_and_backup
+        local _db="$ZNAV_DATA_DIR/db.tsv" _bak="$ZNAV_DATA_DIR/db.tsv.bak"
+        integer _db_ex=0 _db_rd=0 _db_tot=0 _db_val=0 _db_bad=0
+        integer _bak_ex=0 _bak_rd=0 _bak_tot=0 _bak_val=0 _bak_bad=0
+        local _db_ino="" _bak_ino=""
+        if [[ -e $_db || -L $_db ]]; then
+          _db_ex=1
+          if [[ -f $_db && ! -L $_db && -r $_db ]] && _znav_doctor_scan_records "$_db"; then
+            _db_rd=1
+            _db_tot=$_scan_total
+            _db_val=$_scan_valid
+            _db_bad=$_scan_bad
+            if (( $+builtins[zstat] )); then
+              local -A _db_st=()
+              zstat -L -H _db_st -- "$_db" 2>/dev/null && _db_ino=${_db_st[inode]:-}
+            fi
+          fi
+        fi
+        if [[ -e $_bak || -L $_bak ]]; then
+          _bak_ex=1
+          if [[ -f $_bak && ! -L $_bak && -r $_bak ]] && _znav_doctor_scan_records "$_bak"; then
+            _bak_rd=1
+            _bak_tot=$_scan_total
+            _bak_val=$_scan_valid
+            _bak_bad=$_scan_bad
+            if (( $+builtins[zstat] )); then
+              local -A _bak_st=()
+              zstat -L -H _bak_st -- "$_bak" 2>/dev/null && _bak_ino=${_bak_st[inode]:-}
+            fi
+          fi
+        fi
+        if (( !_db_ex && !_bak_ex )); then
+          _znav_doctor_add db_snapshot_and_backup storage info \
+            "db.tsv not yet initialized (created on first compaction)"
+        else
+          local -a _db_fails=() _db_warns=()
+          if (( _db_ex && !_db_rd )); then
+            _db_fails+=("db.tsv exists but is not a readable regular file")
+          fi
+          if (( _bak_rd && _bak_val > 0 )) && (( !_db_ex || (_db_rd && _db_val == 0) )); then
+            _db_fails+=("db.tsv is missing, empty, or corrupt (${_db_val}/${_db_tot} valid) while db.tsv.bak has ${_bak_val} valid record(s)")
+          fi
+          if (( _db_rd && _bak_rd )) && [[ -n $_db_ino && -n $_bak_ino && $_db_ino == $_bak_ino ]]; then
+            _db_fails+=("db.tsv and db.tsv.bak share inode ${_db_ino} (backup not isolated)")
+          fi
+          if (( _db_rd && _db_bad > 0 )); then
+            _db_warns+=("db.tsv has ${_db_bad} malformed record(s) out of ${_db_tot}")
+          fi
+          if (( _bak_ex && !_bak_rd )); then
+            _db_warns+=("db.tsv.bak exists but is not a readable regular file")
+          elif (( _bak_rd && _bak_bad > 0 )); then
+            _db_warns+=("db.tsv.bak has ${_bak_bad} malformed record(s) out of ${_bak_tot}")
+          fi
+          if (( ${#_db_fails} > 0 )); then
+            local -a _db_all=("${_db_fails[@]}" "${_db_warns[@]}")
+            _znav_doctor_add db_snapshot_and_backup storage fail \
+              "${(j:; :)_db_all}" \
+              "Inspect db.tsv and db.tsv.bak in $ZNAV_DATA_DIR, fix permissions, then run 'znav compact' to restore and separate inodes"
+          elif (( ${#_db_warns} > 0 )); then
+            _znav_doctor_add db_snapshot_and_backup storage warn \
+              "${(j:; :)_db_warns}" \
+              "Inspect malformed records in $ZNAV_DATA_DIR and run 'znav compact' to rewrite a clean snapshot"
+          elif (( _bak_ex )); then
+            _znav_doctor_add db_snapshot_and_backup storage pass \
+              "db.tsv (${_db_val} valid records) and separate-inode db.tsv.bak (${_bak_val} valid records) healthy"
+          else
+            _znav_doctor_add db_snapshot_and_backup storage pass \
+              "db.tsv (${_db_val} valid records) healthy (db.tsv.bak will be created on next compaction)"
+          fi
+        fi
+
+        # Check 8: wal_health
+        local _wal="$ZNAV_DATA_DIR/wal.log"
+        local -a _wcomps=("$ZNAV_DATA_DIR"/wal.compacting(N) "$ZNAV_DATA_DIR"/wal.compacting.*(N))
+        integer _wal_thresh=$(( 2 * ${#_ZNAV_SCORE} + 64 ))
+        integer _wal_fail=0 _wal_tot=0 _wal_bad=0
+        local -a _wal_warns=()
+        if [[ -e $_wal || -L $_wal ]]; then
+          if [[ ! -f $_wal || -L $_wal || ! -r $_wal ]] || ! _znav_doctor_scan_records "$_wal"; then
+            _wal_fail=1
+          else
+            _wal_tot=$_scan_total
+            _wal_bad=$_scan_bad
+            (( _wal_bad > 0 )) && _wal_warns+=("wal.log has ${_wal_bad} malformed record(s) out of ${_wal_tot}")
+            (( _wal_tot > _wal_thresh )) && _wal_warns+=("wal.log has ${_wal_tot} lines (exceeds compaction threshold ${_wal_thresh})")
+          fi
+        fi
+        if (( ${#_wcomps} > 0 )); then
+          local -a _wc_desc=()
+          local _wc
+          for _wc in "${(@o)_wcomps}"; do
+            if [[ -f $_wc && ! -L $_wc && -r $_wc ]] && _znav_doctor_scan_records "$_wc"; then
+              _wc_desc+=("${_wc:t}(${_scan_valid}/${_scan_total} valid)")
+            else
+              _wc_desc+=("${_wc:t}(unreadable)")
+            fi
+          done
+          _wal_warns+=("${#_wcomps} leftover compaction shard(s): ${(j:, :)_wc_desc}")
+        fi
+        if (( _wal_fail )); then
+          _znav_doctor_add wal_health storage fail \
+            "wal.log exists but is not a readable regular file" \
+            "Inspect $ZNAV_DATA_DIR/wal.log (remove symlink or fix permissions)"
+        elif (( ${#_wal_warns} > 0 )); then
+          _znav_doctor_add wal_health storage warn \
+            "${(j:; :)_wal_warns}" \
+            "Run 'znav compact' to merge WAL and any leftover wal.compacting* shards into db.tsv"
+        else
+          _znav_doctor_add wal_health storage pass \
+            "wal.log healthy (${_wal_tot} lines <= threshold ${_wal_thresh}); 0 leftover wal.compacting* shards"
+        fi
+
+        # Check 9: orphan_staging_artifacts
+        local -a _o_dbtmp=("$ZNAV_DATA_DIR"/db.tsv.tmp.*(N))
+        local -a _o_baktmp=("$ZNAV_DATA_DIR"/db.tsv.bak.tmp.*(N))
+        local -a _o_reclaim=("$ZNAV_DATA_DIR"/compact.lock.reclaim.*(N))
+        local -a _orph_desc=()
+        local _of
+        for _of in "${(@o)_o_dbtmp}"; do
+          if [[ -f $_of && ! -L $_of && -r $_of ]] && _znav_doctor_scan_records "$_of"; then
+            _orph_desc+=("${_of:t} (${_scan_valid} valid records)")
+          else
+            _orph_desc+=("${_of:t} (unreadable)")
+          fi
+        done
+        for _of in "${(@o)_o_baktmp}"; do
+          _orph_desc+=("${_of:t}")
+        done
+        for _of in "${(@o)_o_reclaim}"; do
+          _orph_desc+=("${_of:t}")
+        done
+        if (( ${#_orph_desc} > 0 )); then
+          _znav_doctor_add orphan_staging_artifacts storage warn \
+            "${#_orph_desc} orphaned staging artifact(s): ${(j:, :)_orph_desc}" \
+            "Inspect orphaned files in $ZNAV_DATA_DIR before deleting; db.tsv.tmp.* may contain unmerged history (back up and merge before removing)"
+        else
+          _znav_doctor_add orphan_staging_artifacts storage pass \
+            "No orphaned staging artifacts (db.tsv.tmp.*, db.tsv.bak.tmp.*, compact.lock.reclaim.*)"
+        fi
+
+        # Check 10: compaction_locks
+        local _flock="$ZNAV_DATA_DIR/compact.flock" _lock="$ZNAV_DATA_DIR/compact.lock"
+        local -a _lk_fails=()
+        local _lk_warn="" _lk_info=""
+        if [[ -e $_flock || -L $_flock ]] && [[ ! -f $_flock || -L $_flock ]]; then
+          _lk_fails+=("compact.flock exists but is not a regular file")
+        fi
+        if [[ -e $_lock || -L $_lock ]]; then
+          if [[ -L $_lock || ! -d $_lock ]]; then
+            _lk_fails+=("compact.lock exists but is a symlink or non-directory")
+          else
+            integer _lk_mtime=0 _lk_age=0 _now_sec=${EPOCHSECONDS:-0}
+            if (( $+builtins[zstat] )); then
+              local -A _lk_st=()
+              if zstat -L -H _lk_st -- "$_lock" 2>/dev/null; then
+                _lk_mtime=${_lk_st[mtime]:-0}
+                (( _lk_mtime > 0 && _now_sec >= _lk_mtime )) && (( _lk_age = _now_sec - _lk_mtime ))
+              fi
+            fi
+            if (( _lk_mtime > 0 && _lk_age >= _cfg_stale_sec )); then
+              _lk_warn="Stale compact.lock directory detected (age ${_lk_age}s >= ZNAV_LOCK_STALE_SECONDS=${_cfg_stale_sec}s)"
+            else
+              _lk_info="Active compact.lock directory present (age ${_lk_age}s < ${_cfg_stale_sec}s; compaction may be in progress)"
+            fi
+          fi
+        fi
+        if (( ${#_lk_fails} > 0 )); then
+          _znav_doctor_add compaction_locks storage fail \
+            "${(j:; :)_lk_fails}" \
+            "Inspect and remove corrupt lock artifact(s) in $ZNAV_DATA_DIR once no compaction is running"
+        elif [[ -n $_lk_warn ]]; then
+          _znav_doctor_add compaction_locks storage warn \
+            "$_lk_warn" \
+            "Run 'znav compact' to atomically reclaim the stale compact.lock directory"
+        elif [[ -n $_lk_info ]]; then
+          _znav_doctor_add compaction_locks storage info \
+            "$_lk_info"
+        else
+          _znav_doctor_add compaction_locks storage pass \
+            "No stale compact.lock; compact.flock clean"
+        fi
+      fi
+
+      # -----------------------------------------------------------------------
+      # Group 4: runtime
+      # -----------------------------------------------------------------------
+      # Check 11: shell_options
+      integer _cdable_want=1
+      [[ -z ${ZNAV_CDABLE_VARS-1} || ${ZNAV_CDABLE_VARS-1} == [+-]#0## ]] && _cdable_want=0
+      if [[ $_znav_caller_cdablevars == off ]] && (( _cdable_want )); then
+        _znav_doctor_add shell_options runtime warn \
+          "CDABLE_VARS=off while ZNAV_CDABLE_VARS=${ZNAV_CDABLE_VARS-1} (AUTO_CD=${_znav_caller_autocd})" \
+          "Run 'setopt CDABLE_VARS' or 'znav init --auto-cd' (or set ZNAV_CDABLE_VARS=0 to opt out)"
+      elif [[ $_znav_caller_autocd == on && $_znav_caller_cdablevars == on ]]; then
+        _znav_doctor_add shell_options runtime pass \
+          "AUTO_CD=on, CDABLE_VARS=on (bare shortcodes active)"
+      elif [[ $_znav_caller_autocd == off ]]; then
+        _znav_doctor_add shell_options runtime info \
+          "AUTO_CD=off, CDABLE_VARS=${_znav_caller_cdablevars} (~code and '${ZNAV_CMD:-j} code' active; run 'setopt AUTO_CD' or 'znav init --auto-cd' for bare shortcodes)"
+      else
+        _znav_doctor_add shell_options runtime info \
+          "AUTO_CD=on, CDABLE_VARS=off (opted out via ZNAV_CDABLE_VARS=${ZNAV_CDABLE_VARS:-0})"
+      fi
+
+      # Check 12: hooks_and_completion
+      local -a _hk_fails=() _hk_warns=()
+      integer _has_chpwd=0 _has_zshexit=0 _has_dname=0 _has_precmd=0
+      (( $+chpwd_functions )) && _has_chpwd=${chpwd_functions[(Ie)_znav_chpwd]}
+      (( $+zshexit_functions )) && _has_zshexit=${zshexit_functions[(Ie)_znav_zshexit]}
+      (( $+zsh_directory_name_functions )) && _has_dname=${zsh_directory_name_functions[(Ie)_znav_directory_name]}
+      (( $+precmd_functions )) && _has_precmd=${precmd_functions[(Ie)_znav_precmd_once]}
+      (( !_has_chpwd )) && _hk_fails+=("chpwd_functions missing _znav_chpwd")
+      (( !_has_zshexit )) && _hk_fails+=("zshexit_functions missing _znav_zshexit")
+      (( !_has_dname )) && _hk_fails+=("zsh_directory_name_functions missing _znav_directory_name")
+
+      if [[ -n ${ZNAV_CMD:-} && ${ZNAV_CMD} != none ]] && (( ! $+functions[$ZNAV_CMD] )); then
+        _hk_warns+=("active ZNAV_CMD='${ZNAV_CMD}' function not defined")
+      fi
+      local _fn_dir="${ZNAV_PLUGIN_DIR:-}/functions"
+      integer _fpath_idx=0
+      [[ -n ${ZNAV_PLUGIN_DIR:-} ]] && _fpath_idx=${fpath[(Ie)$_fn_dir]}
+      (( !_fpath_idx )) && _hk_warns+=("${_fn_dir} absent from \$fpath")
+      if (( $+_comps && ${#_comps} > 0 )); then
+        if [[ ${_comps[znav]:-} != _znav ]]; then
+          _hk_warns+=("_comps[znav]='${_comps[znav]:-unset}' (expected _znav)")
+        fi
+        if [[ -n ${ZNAV_CMD:-} && ${ZNAV_CMD} != none && ${_comps[$ZNAV_CMD]:-} != _znav ]]; then
+          _hk_warns+=("_comps[${ZNAV_CMD}]='${_comps[$ZNAV_CMD]:-unset}' (expected _znav)")
+        fi
+      fi
+      if (( ${#_hk_fails} > 0 )); then
+        local -a _hk_all=("${_hk_fails[@]}" "${_hk_warns[@]}")
+        _znav_doctor_add hooks_and_completion runtime fail \
+          "${(j:; :)_hk_all}" \
+          "Re-source znav.plugin.zsh to re-register core hooks (chpwd, zshexit, zsh_directory_name)"
+      elif (( ${#_hk_warns} > 0 )); then
+        _znav_doctor_add hooks_and_completion runtime warn \
+          "${(j:; :)_hk_warns}" \
+          "Re-source znav.plugin.zsh or bind completions via 'compdef _znav znav'"
+      elif (( _has_precmd )); then
+        _znav_doctor_add hooks_and_completion runtime info \
+          "Core hooks (chpwd, zshexit, zsh_directory_name) and fpath registered; _znav_precmd_once still armed (fires before first prompt)"
+      else
+        _znav_doctor_add hooks_and_completion runtime pass \
+          "Core hooks (chpwd, zshexit, zsh_directory_name), fpath, and command wrapper registered"
+      fi
+
+      # Check 13: bijection_and_projections (strictly read-only; never rebuilds or mutates)
+      local -a _bij_fails=() _bij_warns=()
+      integer _n_score=${#_ZNAV_SCORE} _n_d2c=${#_ZNAV_DIR2CODE} _n_c2d=${#_ZNAV_CODE2DIR}
+      local _bd _bc
+      if (( _ZNAV_CACHE_VALID && !_ZNAV_ALL_DIRTY )); then
+        if (( _n_score != _n_d2c || _n_d2c != _n_c2d )); then
+          _bij_fails+=("bijection cardinality mismatch (SCORE=${_n_score}, DIR2CODE=${_n_d2c}, CODE2DIR=${_n_c2d})")
+        else
+          integer _inv_bad=0
+          for _bd _bc in "${(@kv)_ZNAV_DIR2CODE}"; do
+            if (( ! $+_ZNAV_SCORE[$_bd] )) || [[ ${_ZNAV_CODE2DIR[$_bc]:-} != $_bd ]]; then
+              (( _inv_bad++ ))
+            fi
+          done
+          for _bc _bd in "${(@kv)_ZNAV_CODE2DIR}"; do
+            if [[ ${_ZNAV_DIR2CODE[$_bd]:-} != $_bc ]]; then
+              (( _inv_bad++ ))
+            fi
+          done
+          (( _inv_bad > 0 )) && _bij_fails+=("bijection inverse mismatch in ${_inv_bad} mapping(s)")
+        fi
+      elif (( _ZNAV_CACHE_VALID && _ZNAV_ALL_DIRTY )); then
+        integer _ti _top_len=${#_ZNAV_TOP_DIRS} _top_bad=0
+        local _td _tc _tpos
+        for (( _ti = 1; _ti <= _top_len; _ti++ )); do
+          _td=${_ZNAV_TOP_DIRS[_ti]}
+          _tc=${_ZNAV_DIR2CODE[$_td]:-}
+          _tpos=${_ZNAV_TOP_POS[$_td]:-0}
+          if (( ! $+_ZNAV_SCORE[$_td] )) || [[ $_tpos != $_ti || -z $_tc || ${_ZNAV_CODE2DIR[$_tc]:-} != $_td ]]; then
+            (( _top_bad++ ))
+          fi
+        done
+        (( _top_bad > 0 )) && _bij_fails+=("lazy top-M projection mismatch in ${_top_bad} entry/entries")
+      elif (( _n_score > 0 )); then
+        _bij_warns+=("projection cache invalidated (_ZNAV_CACHE_VALID=0; will rebuild on next lookup)")
+      fi
+
+      local -a _nd_drift=() _nd_shadow=()
+      integer _doc_avoid=1
+      [[ -z ${ZNAV_AVOID_COMMANDS-1} || ${ZNAV_AVOID_COMMANDS-1} == [+-]#0## ]] && _doc_avoid=0
+      local _oc _od
+      for _oc _od in "${(@kv)_ZNAV_OWNED_NAMEDDIRS}"; do
+        if [[ ${nameddirs[$_oc]:-} != $_od ]]; then
+          _nd_drift+=("~${_oc}")
+        fi
+        if (( _doc_avoid )); then
+          integer _rw_idx=${reswords[(Ie)$_oc]}
+          if (( $+aliases[$_oc] || $+functions[$_oc] || $+commands[$_oc] || $+builtins[$_oc] || _rw_idx )); then
+            _nd_shadow+=("$_oc")
+          fi
+        fi
+      done
+      if (( ${#_nd_drift} > 0 )); then
+        _bij_warns+=("${#_nd_drift} owned nameddir(s) drifted from \$nameddirs: ${(j:, :)_nd_drift[1,5]}")
+      fi
+      if (( ${#_nd_shadow} > 0 )); then
+        _bij_warns+=("${#_nd_shadow} projected shortcode(s) shadowed by commands/aliases/functions: ${(j:, :)_nd_shadow[1,5]}")
+      fi
+
+      if [[ -n ${ZNAV_PWD_CODE:-} ]]; then
+        local _pwd_c="" _home_c=""
+        _znav_canon_path "${PWD:-}" && _pwd_c=$REPLY
+        if [[ -n ${HOME:-} ]]; then
+          _znav_canon_path "$HOME" && _home_c=$REPLY
+        fi
+        if [[ -n $_home_c && $_pwd_c == $_home_c ]]; then
+          _bij_warns+=("ZNAV_PWD_CODE='${ZNAV_PWD_CODE}' set while PWD is \$HOME")
+        elif [[ ${nameddirs[$ZNAV_PWD_CODE]:-} != $_pwd_c ]]; then
+          _bij_warns+=("ZNAV_PWD_CODE='${ZNAV_PWD_CODE}' does not match \$nameddirs / PWD (${_pwd_c})")
+        fi
+      fi
+
+      local _ovf_note=""
+      if (( _n_score > _eff_max_nd )); then
+        _ovf_note=" ($(( _n_score - _eff_max_nd )) beyond ZNAV_MAX_NAMEDDIRS=${_eff_max_nd}, reachable via ~[code])"
+      fi
+      if (( ${#_bij_fails} > 0 )); then
+        local -a _bij_all=("${_bij_fails[@]}" "${_bij_warns[@]}")
+        _znav_doctor_add bijection_and_projections runtime fail \
+          "${(j:; :)_bij_all}" \
+          "Run 'znav compact' (or reload znav.plugin.zsh) to rebuild bijection tables"
+      elif (( ${#_bij_warns} > 0 )); then
+        _znav_doctor_add bijection_and_projections runtime warn \
+          "${(j:; :)_bij_warns}" \
+          "Run 'znav compact' to re-project shortcodes cleanly around manual hash -d or new aliases/commands"
+      else
+        _znav_doctor_add bijection_and_projections runtime pass \
+          "Bijection consistent (${_n_score} tracked, ${#_ZNAV_OWNED_NAMEDDIRS} static nameddirs)${_ovf_note}"
+      fi
+
+      # Check 14: tracked_dirs_liveness
+      local -a _dead_dirs=()
+      local _ld
+      integer _vol_dead=0
+      for _ld in "${(@ok)_ZNAV_SCORE}"; do
+        if [[ ! -d $_ld ]]; then
+          _dead_dirs+=("$_ld")
+          [[ $_ld == /Volumes/* ]] && (( _vol_dead++ ))
+        fi
+      done
+      if (( ${#_dead_dirs} > 0 )); then
+        local _dead_sample="${(j:, :)_dead_dirs[1,5]}"
+        (( ${#_dead_dirs} > 5 )) && _dead_sample+=", ... (+$(( ${#_dead_dirs} - 5 )) more)"
+        local _vol_note=""
+        (( _vol_dead > 0 )) && _vol_note=" (${_vol_dead} under /Volumes/*)"
+        _znav_doctor_add tracked_dirs_liveness runtime warn \
+          "${#_dead_dirs} of ${_n_score} tracked directory/directories missing on disk${_vol_note}: ${_dead_sample}" \
+          "Check external drives (e.g. /Volumes/*) are mounted before running 'znav prune'"
+      else
+        _znav_doctor_add tracked_dirs_liveness runtime pass \
+          "All ${_n_score} tracked directory/directories exist on disk"
+      fi
+
+      # Check 15: p10k_integration
+      integer _p10k_detected=0
+      if (( $+functions[p10k] || $+functions[prompt_dir] || $+parameters[POWERLEVEL9K_LEFT_PROMPT_ELEMENTS] || $+parameters[POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS] )); then
+        _p10k_detected=1
+      fi
+      integer _p10k_depth=${_ZNAV_P10K_STASH_DEPTH:-0}
+      if (( _p10k_depth > 0 )); then
+        _znav_doctor_add p10k_integration runtime fail \
+          "_ZNAV_P10K_STASH_DEPTH=${_p10k_depth} > 0 (stashed static nameddirs leaked)" \
+          "Run '_znav_p10k_unstash_nameddirs' or reload your shell to restore static nameddirs"
+      elif (( !_p10k_detected )); then
+        _znav_doctor_add p10k_integration runtime info \
+          "Powerlevel10k not detected in current shell"
+      else
+        local -a _p10k_warns=()
+        local _pmode=${ZNAV_P10K_PROMPT:-both}
+        if [[ $_pmode != off ]]; then
+          if (( $+functions[prompt_dir] )) && [[ ${functions[prompt_dir]} != *_znav_orig_prompt_dir* ]]; then
+            _p10k_warns+=("prompt_dir is not wrapped by znav")
+          fi
+          if (( $+functions[p10k] )) && [[ ${functions[p10k]} != *_znav_orig_p10k* ]] && { (( ! $+__p9k_instant_prompt_active )) || (( $+functions[prompt_dir] )); }; then
+            _p10k_warns+=("p10k is not wrapped by znav")
+          fi
+          if [[ $_pmode == (both|shortcode) ]]; then
+            integer _has_zseg=0 _zi=0
+            if (( $+parameters[POWERLEVEL9K_LEFT_PROMPT_ELEMENTS] )); then
+              _zi=${POWERLEVEL9K_LEFT_PROMPT_ELEMENTS[(I)znav(|_joined)]}
+              (( _zi > 0 )) && _has_zseg=1
+            fi
+            if (( !_has_zseg && $+parameters[POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS] )); then
+              _zi=${POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS[(I)znav(|_joined)]}
+              (( _zi > 0 )) && _has_zseg=1
+            fi
+            if (( !_has_zseg )); then
+              _p10k_warns+=("znav/znav_joined absent from POWERLEVEL9K_{LEFT,RIGHT}_PROMPT_ELEMENTS (mode=${_pmode})")
+            fi
+          fi
+        fi
+        if (( ${#_p10k_warns} > 0 )); then
+          _znav_doctor_add p10k_integration runtime warn \
+            "${(j:; :)_p10k_warns}" \
+            "Run 'p10k reload' or '_znav_p10k_setup' (or set ZNAV_P10K_PROMPT=off)"
+        else
+          _znav_doctor_add p10k_integration runtime pass \
+            "Powerlevel10k integration active (mode=${_pmode}, stash_depth=0)"
+        fi
+      fi
+
+      # Check 16: bytecode_freshness
+      if [[ -z ${ZNAV_PLUGIN_DIR:-} || ! -d $ZNAV_PLUGIN_DIR ]]; then
+        _znav_doctor_add bytecode_freshness runtime warn \
+          "ZNAV_PLUGIN_DIR is unset or not a directory; cannot inspect .zwc bytecode" \
+          "Re-source znav.plugin.zsh so ZNAV_PLUGIN_DIR points to the plugin directory"
+      else
+        local -a _bc_srcs=() _bc_warns=()
+        [[ -f "$ZNAV_PLUGIN_DIR/znav.plugin.zsh" ]] && _bc_srcs+=("$ZNAV_PLUGIN_DIR/znav.plugin.zsh")
+        [[ -f "$ZNAV_PLUGIN_DIR/zsh-znav.plugin.zsh" ]] && _bc_srcs+=("$ZNAV_PLUGIN_DIR/zsh-znav.plugin.zsh")
+        local _bf
+        if [[ -d "$ZNAV_PLUGIN_DIR/functions" ]]; then
+          for _bf in "$ZNAV_PLUGIN_DIR"/functions/*(.N); do
+            [[ $_bf == *.zwc || $_bf == *.zwc.old ]] && continue
+            _bc_srcs+=("$_bf")
+          done
+        fi
+        local -a _zwc_old=("$ZNAV_PLUGIN_DIR"/*.zwc.old(N) "$ZNAV_PLUGIN_DIR"/functions/*.zwc.old(N))
+        if (( ${#_zwc_old} > 0 )); then
+          _bc_warns+=("${#_zwc_old} leftover *.zwc.old file(s)")
+        fi
+        integer _bc_compiled=0 _bc_missing=0
+        local _bsrc _bzwc
+        for _bsrc in "${_bc_srcs[@]}"; do
+          _bzwc="${_bsrc}.zwc"
+          if [[ -e $_bzwc || -L $_bzwc ]]; then
+            (( _bc_compiled++ ))
+            if [[ ! -f $_bzwc || ! -r $_bzwc ]]; then
+              _bc_warns+=("${_bzwc:t} is unreadable or not a regular file")
+            elif (( $+builtins[zstat] )); then
+              local -A _st_bsrc=() _st_bzwc=()
+              if zstat -H _st_bsrc -- "$_bsrc" 2>/dev/null && zstat -H _st_bzwc -- "$_bzwc" 2>/dev/null; then
+                integer _mt_src=${_st_bsrc[mtime]:-0} _mt_zwc=${_st_bzwc[mtime]:-0}
+                if (( _mt_zwc < _mt_src )); then
+                  _bc_warns+=("${_bzwc:t} is older than ${_bsrc:t}")
+                fi
+              fi
+            fi
+          else
+            (( _bc_missing++ ))
+          fi
+        done
+        if (( _bc_compiled > 0 && _bc_missing > 0 )); then
+          _bc_warns+=("partially compiled (${_bc_compiled}/${#_bc_srcs} files have .zwc bytecode)")
+        fi
+        if (( ${#_bc_warns} > 0 )); then
+          _znav_doctor_add bytecode_freshness runtime warn \
+            "${(j:; :)_bc_warns}" \
+            "Run 'znav compile' to rebuild .zwc bytecode cleanly"
+        elif (( _bc_compiled == 0 )); then
+          _znav_doctor_add bytecode_freshness runtime info \
+            "No .zwc bytecode compiled (${#_bc_srcs} source files; optional: run 'znav compile')"
+        else
+          _znav_doctor_add bytecode_freshness runtime pass \
+            "All ${_bc_compiled} .zwc bytecode files are readable and up to date"
+        fi
+      fi
+
+      # -----------------------------------------------------------------------
+      # Group 5: macos_shortcut (Darwin only)
+      # -----------------------------------------------------------------------
+      if [[ ${OSTYPE:-} != darwin* ]]; then
+        _znav_doctor_add macos_shortcut macos_shortcut info \
+          "Skipped (non-macOS platform: ${OSTYPE:-unknown})"
+      elif [[ -z ${HOME:-} || $HOME != /* ]]; then
+        _znav_doctor_add macos_shortcut macos_shortcut info \
+          "Skipped (HOME is unset or non-absolute)"
+      else
+        local _mac_bindir=""
+        if [[ -n ${XDG_BIN_HOME:-} && $XDG_BIN_HOME == /* ]]; then
+          _mac_bindir="${XDG_BIN_HOME%/}"
+        else
+          _mac_bindir="${HOME%/}/.local/bin"
+        fi
+        local _mac_bin="${_mac_bindir}/znav-finder"
+        local _mac_plist="${HOME%/}/Library/LaunchAgents/io.github.dstadulis.zsh-znav.finder.plist"
+        integer _bin_ex=0 _pl_ex=0
+        [[ -e $_mac_bin || -L $_mac_bin ]] && _bin_ex=1
+        [[ -e $_mac_plist || -L $_mac_plist ]] && _pl_ex=1
+
+        if (( !_bin_ex && !_pl_ex )); then
+          _znav_doctor_add macos_shortcut macos_shortcut info \
+            "znav-finder macOS global shortcut not installed (optional: run 'make install-macos-shortcut')"
+        elif (( _bin_ex != _pl_ex )); then
+          if (( _bin_ex )); then
+            _znav_doctor_add macos_shortcut macos_shortcut warn \
+              "znav-finder binary exists (${_mac_bin}) without LaunchAgent plist (${_mac_plist})" \
+              "Run 'make install-macos-shortcut' to finish setup or 'make uninstall-macos-shortcut' to remove"
+          else
+            _znav_doctor_add macos_shortcut macos_shortcut warn \
+              "LaunchAgent plist exists (${_mac_plist}) without znav-finder binary (${_mac_bin})" \
+              "Run 'make install-macos-shortcut' to rebuild binary or 'make uninstall-macos-shortcut' to remove"
+          fi
+        else
+          local -a _mac_fails=() _mac_warns=()
+          if [[ ! -f $_mac_bin || ! -x $_mac_bin ]]; then
+            _mac_fails+=("binary ${_mac_bin} is not an executable regular file")
+          fi
+          if [[ -L $_mac_plist ]]; then
+            _mac_fails+=("LaunchAgent plist ${_mac_plist} is a symlink")
+          elif [[ ! -f $_mac_plist || ! -r $_mac_plist ]]; then
+            _mac_fails+=("LaunchAgent plist ${_mac_plist} is not a readable regular file")
+          else
+            integer _pl_too_big=0 _pl_size=0
+            if (( $+builtins[zstat] )); then
+              local -A _pl_st=()
+              if zstat -L -H _pl_st -- "$_mac_plist" 2>/dev/null; then
+                _pl_size=${_pl_st[size]:-0}
+                (( _pl_size > 65536 )) && _pl_too_big=1
+              fi
+            fi
+            if (( _pl_too_big )); then
+              _mac_fails+=("LaunchAgent plist exceeds 64KiB (${_pl_size} bytes)")
+            else
+              local _pl_line _pl_bin="" _pl_plugin="" _pl_zsh="" _pl_key="" _sval=""
+              local _dq='"' _sq="'"
+              integer _in_args=0 _in_env=0 _exp_plug=0 _pl_lno=0
+              if [[ -f "$_mac_plist" && ! -L "$_mac_plist" && -r "$_mac_plist" ]]; then
+                {
+                  while IFS='' read -r _pl_line || [[ -n $_pl_line ]]; do
+                    (( _pl_lno++ ))
+                    (( _pl_lno > 256 )) && break
+                    if [[ $_pl_line == *"<key>ProgramArguments</key>"* ]]; then
+                      _in_args=1
+                      _in_env=0
+                      continue
+                    elif [[ $_pl_line == *"<key>EnvironmentVariables</key>"* ]]; then
+                      _in_env=1
+                      _in_args=0
+                      _pl_key=""
+                      continue
+                    fi
+                    if (( _in_args )); then
+                      if [[ $_pl_line == *"</array>"* ]]; then
+                        _in_args=0
+                        continue
+                      fi
+                      if [[ $_pl_line == *"<string>"*"</string>"* ]]; then
+                        _sval=${_pl_line#*"<string>"}
+                        _sval=${_sval%%"</string>"*}
+                        _sval=${_sval//&lt;/<}
+                        _sval=${_sval//&gt;/>}
+                        _sval=${_sval//&quot;/$_dq}
+                        _sval=${_sval//&apos;/$_sq}
+                        _sval=${_sval//&amp;/&}
+                        if [[ -z $_pl_bin ]]; then
+                          _pl_bin=$_sval
+                        elif (( _exp_plug )); then
+                          _pl_plugin=$_sval
+                          _exp_plug=0
+                        elif [[ $_sval == --plugin ]]; then
+                          _exp_plug=1
+                        elif [[ $_sval == --plugin=* ]]; then
+                          _pl_plugin=${_sval#--plugin=}
+                        fi
+                      fi
+                    elif (( _in_env )); then
+                      if [[ $_pl_line == *"</dict>"* ]]; then
+                        _in_env=0
+                        _pl_key=""
+                        continue
+                      fi
+                      if [[ $_pl_line == *"<key>"*"</key>"* ]]; then
+                        _pl_key=${_pl_line#*"<key>"}
+                        _pl_key=${_pl_key%%"</key>"*}
+                      fi
+                      if [[ $_pl_line == *"<string>"*"</string>"* ]]; then
+                        _sval=${_pl_line#*"<string>"}
+                        _sval=${_sval%%"</string>"*}
+                        _sval=${_sval//&lt;/<}
+                        _sval=${_sval//&gt;/>}
+                        _sval=${_sval//&quot;/$_dq}
+                        _sval=${_sval//&apos;/$_sq}
+                        _sval=${_sval//&amp;/&}
+                        [[ $_pl_key == ZNAV_ZSH ]] && _pl_zsh=$_sval
+                        _pl_key=""
+                      fi
+                    fi
+                  done
+                  true
+                } < "$_mac_plist" 2>/dev/null
+              fi
+              if [[ -z $_pl_bin ]]; then
+                _mac_fails+=("plist ProgramArguments missing binary path")
+              elif [[ ! -f $_pl_bin || ! -x $_pl_bin ]]; then
+                _mac_fails+=("plist references missing or non-executable binary: $_pl_bin")
+              fi
+              if [[ -z $_pl_plugin ]]; then
+                _mac_fails+=("plist ProgramArguments missing --plugin path")
+              elif [[ ! -f $_pl_plugin ]]; then
+                _mac_fails+=("plist --plugin target does not exist: $_pl_plugin")
+              elif [[ -n ${ZNAV_PLUGIN_DIR:-} ]]; then
+                local _pl_repo=${_pl_plugin:A:h} _cur_repo=${ZNAV_PLUGIN_DIR:A}
+                if [[ $_pl_repo != $_cur_repo ]]; then
+                  _mac_warns+=("plist --plugin (${_pl_plugin:A}) points to different repo than ZNAV_PLUGIN_DIR (${_cur_repo})")
+                fi
+              fi
+              if [[ -n $_pl_zsh ]] && [[ ! -x $_pl_zsh || -d $_pl_zsh ]]; then
+                _mac_warns+=("plist ZNAV_ZSH is not executable: $_pl_zsh")
+              fi
+            fi
+          fi
+          local _swift_src="${ZNAV_PLUGIN_DIR:-}/macos/znav-finder.swift"
+          if [[ -f $_swift_src && -f $_mac_bin ]] && (( $+builtins[zstat] )); then
+            local -A _st_sw=() _st_mb=()
+            if zstat -H _st_sw -- "$_swift_src" 2>/dev/null && zstat -H _st_mb -- "$_mac_bin" 2>/dev/null; then
+              integer _mt_sw=${_st_sw[mtime]:-0} _mt_mb=${_st_mb[mtime]:-0}
+              if (( _mt_mb < _mt_sw )); then
+                _mac_warns+=("znav-finder binary (${_mac_bin}) is older than macos/znav-finder.swift")
+              fi
+            fi
+          fi
+          if (( ${#_mac_fails} > 0 )); then
+            local -a _mac_all=("${_mac_fails[@]}" "${_mac_warns[@]}")
+            _znav_doctor_add macos_shortcut macos_shortcut fail \
+              "${(j:; :)_mac_all}" \
+              "Run 'make install-macos-shortcut' from ${ZNAV_PLUGIN_DIR:-repo} to rebuild binary and LaunchAgent plist"
+          elif (( ${#_mac_warns} > 0 )); then
+            _znav_doctor_add macos_shortcut macos_shortcut warn \
+              "${(j:; :)_mac_warns}" \
+              "Run 'make install-macos-shortcut' from ${ZNAV_PLUGIN_DIR:-repo} to rebuild and sync LaunchAgent"
+          else
+            _znav_doctor_add macos_shortcut macos_shortcut pass \
+              "znav-finder binary and LaunchAgent plist valid and aligned with ${ZNAV_PLUGIN_DIR:-plugin}"
+          fi
+        fi
+      fi
+
+      # -----------------------------------------------------------------------
+      # Render report & compute exit code (0=ok, 2=warn, 1=fail)
+      # -----------------------------------------------------------------------
+      local _overall="ok"
+      if (( _doc_fail > 0 )); then
+        _overall="fail"
+        _doc_rc=1
+      elif (( _doc_warn > 0 )); then
+        _overall="warn"
+        _doc_rc=2
+      else
+        _overall="ok"
+        _doc_rc=0
+      fi
+
+      integer _ci _cnt=${#_doc_ids}
+      if (( _doc_json )); then
+        local _j_out="" _j_checks="" _j_sep=""
+        local _jid _jgrp _jst _jmsg _jrem
+        for (( _ci = 1; _ci <= _cnt; _ci++ )); do
+          _jst=${_doc_statuses[_ci]}
+          if (( _doc_quiet )) && [[ $_jst != (warn|fail) ]]; then
+            continue
+          fi
+          _znav_doctor_json_escape "${_doc_ids[_ci]}"; _jid=$REPLY
+          _znav_doctor_json_escape "${_doc_groups[_ci]}"; _jgrp=$REPLY
+          _znav_doctor_json_escape "${_doc_msgs[_ci]}"; _jmsg=$REPLY
+          _znav_doctor_json_escape "${_doc_rems[_ci]}"; _jrem=$REPLY
+          _j_checks+="${_j_sep}{\"id\":\"${_jid}\",\"group\":\"${_jgrp}\",\"status\":\"${_jst}\",\"message\":\"${_jmsg}\",\"remediation\":\"${_jrem}\"}"
+          _j_sep=","
+        done
+        _j_out="{\"schema_version\":1,\"status\":\"${_overall}\",\"exit_code\":${_doc_rc},\"read_only\":true,\"summary\":{\"pass\":${_doc_pass},\"warn\":${_doc_warn},\"fail\":${_doc_fail},\"info\":${_doc_info}},\"checks\":[${_j_checks}]}"
+        builtin print -r -- "$_j_out"
+      else
+        local _cur_grp="" _cid _cgrp _cst _cmsg _crem _tag
+        if (( !_doc_quiet )); then
+          builtin print -r -- "znav doctor (read-only)"
+        fi
+        for (( _ci = 1; _ci <= _cnt; _ci++ )); do
+          _cid=${_doc_ids[_ci]}
+          _cgrp=${_doc_groups[_ci]}
+          _cst=${_doc_statuses[_ci]}
+          if (( _doc_quiet )) && [[ $_cst != (warn|fail) ]]; then
+            continue
+          fi
+          if (( !_doc_quiet )) && [[ $_cgrp != $_cur_grp ]]; then
+            _cur_grp=$_cgrp
+            builtin print -r -- ""
+            builtin print -r -- "[$_cur_grp]"
+          fi
+          case $_cst in
+            (pass) _tag="PASS" ;;
+            (warn) _tag="WARN" ;;
+            (fail) _tag="FAIL" ;;
+            (info) _tag="INFO" ;;
+          esac
+          _znav_sanitize_display "${_doc_msgs[_ci]}"
+          _cmsg=$REPLY
+          if (( _doc_quiet )); then
+            builtin print -r -- "[${_tag}] ${_cid}: ${_cmsg}"
+          else
+            builtin print -r -- "  [${_tag}] ${_cid}: ${_cmsg}"
+          fi
+          if [[ -n ${_doc_rems[_ci]} && $_cst == (warn|fail) ]]; then
+            _znav_sanitize_display "${_doc_rems[_ci]}"
+            _crem=$REPLY
+            if (( _doc_quiet )); then
+              builtin print -r -- "  remediation: ${_crem}"
+            else
+              builtin print -r -- "         remediation: ${_crem}"
+            fi
+          fi
+        done
+        if (( !_doc_quiet )); then
+          builtin print -r -- ""
+          builtin print -r -- "Summary: ${_doc_pass} pass, ${_doc_warn} warn, ${_doc_fail} fail, ${_doc_info} info (status: ${_overall}, exit: ${_doc_rc})"
+        fi
+      fi
+    } always {
+      unfunction _znav_abbrev_home _znav_doctor_add _znav_doctor_json_escape _znav_doctor_scan_records 2>/dev/null || true
+    }
+    return $_doc_rc
+    ;;
+
   (help|-h|--help)
     unfunction _znav_abbrev_home 2>/dev/null || true
     builtin print -r -- "Usage: znav <subcommand> [args...]"
@@ -870,6 +2010,7 @@ case $_subcmd in
     builtin print -r -- "  prune                   Remove deleted directories from database & nameddirs"
     builtin print -r -- "  compile                 Bytecode-compile plugin & autoload functions via zcompile"
     builtin print -r -- "  init [--auto-cd]        Enable AUTO_CD + CDABLE_VARS for bare shortcode navigation"
+    builtin print -r -- "  doctor [-q] [--json]    Run read-only diagnostics on storage, locks, hooks & runtime"
     return 0
     ;;
 

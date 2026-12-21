@@ -3715,6 +3715,503 @@ print -r -- "\n--- Suite 18: Crash-Safe Compaction, Backup Self-Healing & XDG --
 }
 
 # ==============================================================================
+# SUITE 19: `znav doctor` Strictly Read-Only, Zero-Fork Diagnostics & Fault Injection
+# ==============================================================================
+print -r -- "\n--- Suite 19: znav doctor (Read-Only, Zero-Fork, Fault Injection, JSON & Security) ---"
+() {
+  local s19="$SANDBOX_ROOT/suite19"
+  local s19_home="$s19/home"
+  local s19_data="$s19/data_healthy"
+  zf_mkdir -p "$s19_home/CODE.REPOSITORIES" "$s19_home/SCRIPTS.REPO" "$s19_home/WORK.PROJECTS" "$s19_data"
+  /bin/chmod 0700 "$s19_data"
+  local exp_h=${s19_home:A}
+
+  # 19a. Healthy exit 0, strict read-only invariance (absent ZNAV_DATA_DIR, REPLY/reply, globals, mtime/file count, no helper leaks),
+  #      PATH="" + warn_create_global + strict Zsh options (ksh_arrays, nounset, err_exit, sh_word_split, no_aliases)
+  local s19a_out
+  s19a_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s19/absent_data_dir" ZNAV_AUTO_SEED=0 /bin/zsh -dfi +Z +m -c '
+    PROMPT="" RPROMPT=""
+    unset XDG_DATA_HOME XDG_BIN_HOME
+    setopt warn_create_global
+    source "$1" || exit 11
+    PATH=""
+
+    # Must NOT create absent ZNAV_DATA_DIR
+    [[ ! -e "$ZNAV_DATA_DIR" ]] || { print -r -- "EXISTED_BEFORE"; exit 12; }
+
+    # Preserve caller REPLY & reply & globals across doctor / --json / -q / --help / bad-arg
+    REPLY="CALLER_REPLY_SENTINEL"
+    reply=("alpha" "beta")
+    local pre_funcs="${(o)${(k)functions}}"
+
+    local out_h out_j out_q out_help err_bad
+    integer rc_h=0 rc_j=0 rc_q=0 rc_help=0 rc_bad=0
+    out_h=$(znav doctor) || rc_h=$?
+    (( rc_h == 0 )) || { print -r -- "ABSENT_RC_H:$rc_h:$out_h"; exit 13; }
+    [[ ! -e "$ZNAV_DATA_DIR" ]] || { print -r -- "CREATED_DATA_DIR"; exit 14; }
+    [[ $REPLY == "CALLER_REPLY_SENTINEL" && "${reply[*]}" == "alpha beta" ]] || { print -r -- "MUTATED_REPLY_H:$REPLY:${reply[*]}"; exit 15; }
+
+    # Direct in-process invocation (non-subshell!) to prove REPLY/reply/functions invariance in live shell
+    znav doctor >/dev/null || exit 16
+    [[ $REPLY == "CALLER_REPLY_SENTINEL" && "${reply[*]}" == "alpha beta" ]] || { print -r -- "LIVE_MUTATED_REPLY:$REPLY:${reply[*]}"; exit 17; }
+    znav doctor --json >/dev/null || exit 18
+    [[ $REPLY == "CALLER_REPLY_SENTINEL" && "${reply[*]}" == "alpha beta" ]] || { print -r -- "LIVE_MUTATED_REPLY_JSON"; exit 19; }
+    znav doctor -q >/dev/null || exit 20
+    znav doctor --help >/dev/null || exit 21
+    znav doctor --unknown-flag >/dev/null 2>&1 || rc_bad=$?
+    (( rc_bad == 1 )) || { print -r -- "BAD_OPT_RC:$rc_bad"; exit 22; }
+    [[ $REPLY == "CALLER_REPLY_SENTINEL" && "${reply[*]}" == "alpha beta" ]] || { print -r -- "LIVE_MUTATED_REPLY_BAD"; exit 23; }
+
+    # Ensure zero leaked helper functions
+    (( ! $+functions[_znav_abbrev_home] )) || { print -r -- "LEAKED_ABBREV"; exit 24; }
+    (( ! $+functions[_znav_doctor_add] )) || { print -r -- "LEAKED_DOC_ADD"; exit 25; }
+    (( ! $+functions[_znav_doctor_json_escape] )) || { print -r -- "LEAKED_DOC_JSON"; exit 26; }
+    (( ! $+functions[_znav_doctor_scan_records] )) || { print -r -- "LEAKED_DOC_SCAN"; exit 27; }
+
+    # Strict caller options: ksh_arrays, nounset, err_exit, sh_word_split, no_aliases + AUTO_CD capture
+    setopt AUTO_CD CDABLE_VARS ksh_arrays nounset err_exit sh_word_split no_aliases
+    local strict_out=""
+    strict_out=$(znav doctor) || exit 28
+    [[ $strict_out == *"[PASS] shell_options: AUTO_CD=on, CDABLE_VARS=on"* ]] || { print -r -- "STRICT_OPT_FAIL:$strict_out"; exit 29; }
+    # Verify caller options were not clobbered
+    [[ -o autocd && -o cdablevars && -o ksharrays && -o nounset && -o errexit && -o shwordsplit && ! -o aliases ]] || { print -r -- "CALLER_OPTS_CLOBBERED"; exit 30; }
+
+    # Verify -q is completely silent (0 bytes) when healthy
+    out_q=$(znav doctor -q) || rc_q=$?
+    (( rc_q == 0 && ${#out_q} == 0 )) || { print -r -- "QUIET_NOT_SILENT:$rc_q:$out_q"; exit 31; }
+
+    print -r -- "S19A_OK"
+  ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 19a (healthy exit 0, strict read-only, REPLY/options/helper invariance, PATH=\"\") exited 0"
+  [[ $s19a_out == *"S19A_OK"* ]] \
+    && pass "znav doctor exits 0 when healthy, never creates absent ZNAV_DATA_DIR, preserves REPLY/reply/options, leaks 0 helpers, and works under PATH=\"\" + strict Zsh options" \
+    || fail "Suite 19a output: $s19a_out"
+
+  # 19b. Disk mtime / file-count / global state invariance on populated DB + backup + WAL
+  local s19b_out
+  s19b_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s19_data" ZNAV_AUTO_SEED=0 /bin/zsh -dfi +Z +m -c '
+    PROMPT="" RPROMPT=""
+    unset XDG_DATA_HOME XDG_BIN_HOME
+    setopt warn_create_global AUTO_CD
+    source "$1" || exit 11
+    cd "$HOME/CODE.REPOSITORIES" && znav compact || exit 12
+    cd "$HOME/SCRIPTS.REPO" && znav compact || exit 13
+    cd "$HOME/WORK.PROJECTS" || exit 14
+    # Enforce clean 0600 on wal.log regardless of host umask
+    zmodload -F zsh/stat b:zstat
+    PATH=""
+
+    # Snapshot disk files + mtimes + in-memory state
+    local -a pre_files=("$ZNAV_DATA_DIR"/*(N))
+    local pre_sig="" f
+    local -A st=()
+    for f in "${(@o)pre_files}"; do
+      zstat -L -H st -- "$f"
+      pre_sig+="${f:t}:${st[inode]}:${st[size]}:${st[mtime]}|"
+    done
+    local pre_mem="${#_ZNAV_SCORE}:${#_ZNAV_DIR2CODE}:${#_ZNAV_CODE2DIR}:${#_ZNAV_OWNED_NAMEDDIRS}:${_ZNAV_WAL_LINES}:${_ZNAV_CACHE_VALID}:${_ZNAV_ALL_DIRTY}:${ZNAV_PWD_CODE}"
+
+    # Run all doctor modes directly in-process
+    znav doctor >/dev/null || exit 15
+    znav doctor --json >/dev/null || exit 16
+    znav doctor -q >/dev/null || exit 17
+    znav doctor -q --json >/dev/null || exit 18
+
+    local -a post_files=("$ZNAV_DATA_DIR"/*(N))
+    local post_sig=""
+    for f in "${(@o)post_files}"; do
+      zstat -L -H st -- "$f"
+      post_sig+="${f:t}:${st[inode]}:${st[size]}:${st[mtime]}|"
+    done
+    local post_mem="${#_ZNAV_SCORE}:${#_ZNAV_DIR2CODE}:${#_ZNAV_CODE2DIR}:${#_ZNAV_OWNED_NAMEDDIRS}:${_ZNAV_WAL_LINES}:${_ZNAV_CACHE_VALID}:${_ZNAV_ALL_DIRTY}:${ZNAV_PWD_CODE}"
+
+    [[ $pre_sig == $post_sig ]] || { print -r -- "DISK_MUTATED:$pre_sig != $post_sig"; exit 19; }
+    [[ $pre_mem == $post_mem ]] || { print -r -- "MEM_MUTATED:$pre_mem != $post_mem"; exit 20; }
+    print -r -- "S19B_OK"
+  ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 19b (populated disk mtime/inode/file-count & in-memory state invariance) exited 0"
+  [[ $s19b_out == *"S19B_OK"* ]] \
+    && pass "znav doctor leaves db.tsv/db.tsv.bak/wal.log mtimes, inodes, file count, and _ZNAV_* globals 100% invariant" \
+    || fail "Suite 19b output: $s19b_out"
+
+  # 19c. Storage & Environment Fault Injection Matrix (exit codes 0, 2, 1 + exact check IDs via JSON)
+  local s19c_out
+  s19c_out=$(python3 -B - "$PLUGIN_FILE" "$s19" "$exp_h" 2>&1 <<'PYEOF'
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+plugin = sys.argv[1]
+s19 = Path(sys.argv[2])
+exp_h = sys.argv[3]
+
+def run_doc(data_dir, extra_zsh="", env_extra=None, args="--json"):
+    env = {
+        "HOME": exp_h,
+        "ZNAV_DATA_DIR": str(data_dir),
+        "ZNAV_AUTO_SEED": "0",
+        "TERM": "dumb",
+        "PATH": "/usr/bin:/bin",
+        "LC_ALL": "en_US.UTF-8",
+    }
+    if env_extra:
+        env.update(env_extra)
+    script = (
+        'PROMPT="" RPROMPT=""; setopt warn_create_global; '
+        'source "$1" || exit 99; '
+        f'{extra_zsh}; '
+        f'PATH=""; znav doctor {args}'
+    )
+    proc = subprocess.run(
+        ["/bin/zsh", "-dfi", "+Z", "+m", "-c", script, "_", plugin],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+def parse_doc(data_dir, extra_zsh="", env_extra=None, args="--json"):
+    rc, out, err = run_doc(data_dir, extra_zsh, env_extra, args)
+    assert err == "", f"Unexpected stderr under warn_create_global: {err!r}"
+    obj = json.loads(out)
+    assert obj["schema_version"] == 1
+    assert obj["read_only"] is True
+    assert obj["exit_code"] == rc
+    by_id = {c["id"]: c for c in obj["checks"]}
+    return rc, obj, by_id
+
+def make_clean_data(name):
+    d = s19 / f"fault_{name}"
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    db = d / "db.tsv"
+    bak = d / "db.tsv.bak"
+    db.write_text(f"S 1700000100.0 $'{exp_h}/CODE.REPOSITORIES'\n", encoding="utf-8")
+    bak.write_text(f"S 1700000050.0 $'{exp_h}/CODE.REPOSITORIES'\n", encoding="utf-8")
+    os.chmod(db, 0o600)
+    os.chmod(bak, 0o600)
+    return d
+
+# 1. Clean baseline -> exit 0
+d_ok = make_clean_data("baseline")
+rc, obj, by_id = parse_doc(d_ok)
+assert rc == 0 and obj["status"] == "ok", f"baseline failed: {obj}"
+assert len(obj["checks"]) == 17, f"expected 17 checks, got {len(obj['checks'])}"
+
+# 2. Orphan staging artifacts (db.tsv.tmp.* with valid records, db.tsv.bak.tmp.*, compact.lock.reclaim.*) -> WARN (rc=2)
+d_orph = make_clean_data("orphan")
+tmpf = d_orph / "db.tsv.tmp.88294"
+tmpf.write_text(
+    f"S 1700000010.0 $'{exp_h}/CODE.REPOSITORIES'\n"
+    f"S 1700000020.0 $'{exp_h}/SCRIPTS.REPO'\n",
+    encoding="utf-8",
+)
+os.chmod(tmpf, 0o600)
+rc, obj, by_id = parse_doc(d_orph)
+assert rc == 2 and obj["status"] == "warn", obj
+assert by_id["orphan_staging_artifacts"]["status"] == "warn"
+assert "db.tsv.tmp.88294 (2 valid records)" in by_id["orphan_staging_artifacts"]["message"]
+
+# Verify -q --json keeps full summary and filters checks to warn/fail
+rc_q, obj_q, _ = parse_doc(d_orph, args="-q --json")
+assert rc_q == 2 and obj_q["summary"] == obj["summary"]
+assert len(obj_q["checks"]) == 1 and obj_q["checks"][0]["id"] == "orphan_staging_artifacts"
+
+# Verify human -q outputs ONLY [WARN] and remediation
+rc_hq, out_hq, err_hq = run_doc(d_orph, args="-q")
+assert rc_hq == 2 and err_hq == ""
+assert "[WARN] orphan_staging_artifacts:" in out_hq and "[PASS]" not in out_hq and "Summary:" not in out_hq
+
+# 3. Stale compact.lock -> WARN (rc=2); fresh compact.lock -> INFO (rc=0); symlink compact.lock -> FAIL (rc=1)
+d_lk = make_clean_data("lock")
+lk = d_lk / "compact.lock"
+lk.mkdir(mode=0o700)
+rc, obj, by_id = parse_doc(d_lk)
+assert rc == 0 and by_id["compaction_locks"]["status"] == "info"
+os.utime(lk, (1700000000, 1700000000))
+rc, obj, by_id = parse_doc(d_lk)
+assert rc == 2 and by_id["compaction_locks"]["status"] == "warn"
+lk.rmdir()
+lk.symlink_to(d_lk / "db.tsv")
+rc, obj, by_id = parse_doc(d_lk)
+assert rc == 1 and by_id["compaction_locks"]["status"] == "fail" and by_id["state_symlinks_and_perms"]["status"] == "fail"
+
+# 4. Leftover wal.compacting* shard -> WARN (rc=2)
+d_wc = make_clean_data("wcomp")
+wc = d_wc / "wal.compacting.99999.1700000300.1"
+wc.write_text(f"V 1700000300.0 $'{exp_h}/SCRIPTS.REPO'\n", encoding="utf-8")
+os.chmod(wc, 0o600)
+rc, obj, by_id = parse_doc(d_wc)
+assert rc == 2 and by_id["wal_health"]["status"] == "warn"
+assert "wal.compacting.99999.1700000300.1" in by_id["wal_health"]["message"]
+
+# 5. Same-inode db.tsv & db.tsv.bak -> FAIL (rc=1)
+d_ino = make_clean_data("same_inode")
+(d_ino / "db.tsv.bak").unlink()
+os.link(d_ino / "db.tsv", d_ino / "db.tsv.bak")
+rc, obj, by_id = parse_doc(d_ino)
+assert rc == 1 and by_id["db_snapshot_and_backup"]["status"] == "fail"
+assert "share inode" in by_id["db_snapshot_and_backup"]["message"]
+
+# 6. 0-byte db.tsv with valid db.tsv.bak -> FAIL (rc=1)
+d_empty = make_clean_data("empty_db")
+(d_empty / "db.tsv").write_text("", encoding="utf-8")
+rc, obj, by_id = parse_doc(d_empty)
+assert rc == 1 and by_id["db_snapshot_and_backup"]["status"] == "fail"
+
+# 7. Malformed DB & WAL lines (incl. multi-sign float corruption ++1.0 / 1e++2 + valid 0.0) -> WARN (rc=2)
+d_mal = make_clean_data("malformed")
+with (d_mal / "db.tsv").open("a", encoding="utf-8") as fh:
+    fh.write(f"S 0.0 $'{exp_h}/SCRIPTS.REPO'\n")
+    fh.write("CORRUPT_LINE_NO_TS\nS not_a_float /tmp\nS ++1.0 /tmp\nS 1e++2 /tmp\n")
+wal = d_mal / "wal.log"
+wal.write_text(f"V 1700000400.0 $'{exp_h}/WORK.PROJECTS'\nBOGUS_WAL\nV --1.0 /tmp\nV 1e+-2 /tmp\n", encoding="utf-8")
+os.chmod(wal, 0o600)
+rc, obj, by_id = parse_doc(d_mal)
+assert rc == 2
+assert by_id["db_snapshot_and_backup"]["status"] == "warn"
+assert "4 malformed record(s) out of 6" in by_id["db_snapshot_and_backup"]["message"], by_id["db_snapshot_and_backup"]
+assert by_id["wal_health"]["status"] == "warn"
+assert "3 malformed record(s) out of 4" in by_id["wal_health"]["message"], by_id["wal_health"]
+
+# 8. Symlinked wal.log -> FAIL (rc=1)
+d_sym = make_clean_data("symlink_wal")
+victim = s19 / "victim_wal"
+victim.write_text("SAFE\n", encoding="utf-8")
+(d_sym / "wal.log").symlink_to(victim)
+rc, obj, by_id = parse_doc(d_sym)
+assert rc == 1
+assert by_id["state_symlinks_and_perms"]["status"] == "fail"
+assert by_id["wal_health"]["status"] == "fail"
+assert victim.read_text(encoding="utf-8") == "SAFE\n"
+
+# 9. World-writable ZNAV_DATA_DIR -> FAIL (rc=1); 0755 -> WARN (rc=2)
+d_perm = make_clean_data("perms")
+os.chmod(d_perm, 0o777)
+rc, obj, by_id = parse_doc(d_perm)
+assert rc == 1 and by_id["data_dir_hygiene"]["status"] == "fail"
+os.chmod(d_perm, 0o755)
+rc, obj, by_id = parse_doc(d_perm)
+assert rc == 2 and by_id["data_dir_hygiene"]["status"] == "warn"
+os.chmod(d_perm, 0o700)
+
+# 10. Relative XDG_DATA_HOME -> WARN (rc=2); relative ZNAV_DATA_DIR -> FAIL (rc=1)
+rc, obj, by_id = parse_doc(d_ok, env_extra={"XDG_DATA_HOME": "relative/xdg"})
+assert rc == 2 and by_id["xdg_data_home"]["status"] == "warn"
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='ZNAV_DATA_DIR="relative/znav"')
+assert rc == 1 and by_id["xdg_data_home"]["status"] == "fail"
+
+# 11. Invalid config parameters (incl. multi-sign floats/ints ++1, 1e++2, ++5, +-5 with 0 stderr) -> WARN (rc=2)
+rc, obj, by_id = parse_doc(
+    d_ok,
+    extra_zsh='ZNAV_HALF_LIFE="-5"; ZNAV_MAX_NAMEDDIRS="-1"; ZNAV_P10K_PROMPT="bogus"; ZNAV_PROMPT_DYNAMIC="bad"; ZNAV_LOCK_STALE_SECONDS="0"',
+)
+assert rc == 2 and by_id["config_params"]["status"] == "warn"
+for k in ("ZNAV_HALF_LIFE", "ZNAV_MAX_NAMEDDIRS", "ZNAV_P10K_PROMPT", "ZNAV_PROMPT_DYNAMIC", "ZNAV_LOCK_STALE_SECONDS"):
+    assert k in by_id["config_params"]["message"], f"missing {k} in {by_id['config_params']['message']}"
+for bad_hl in ("++1", "1e++2", "--1.5"):
+    rc, obj, by_id = parse_doc(d_ok, extra_zsh=f'ZNAV_HALF_LIFE={bad_hl!r}')
+    assert rc == 2 and by_id["config_params"]["status"] == "warn" and "ZNAV_HALF_LIFE" in by_id["config_params"]["message"]
+for bad_mx in ("++5", "+-5", "--5"):
+    rc, obj, by_id = parse_doc(d_ok, extra_zsh=f'ZNAV_MAX_NAMEDDIRS={bad_mx!r}')
+    assert rc == 2 and by_id["config_params"]["status"] == "warn" and "ZNAV_MAX_NAMEDDIRS" in by_id["config_params"]["message"]
+
+# 12. Missing hook -> FAIL (rc=1); CDABLE_VARS=off -> WARN (rc=2); coreutil builtin shadowing -> FAIL (rc=1)
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='add-zsh-hook -d chpwd _znav_chpwd')
+assert rc == 1 and by_id["hooks_and_completion"]["status"] == "fail"
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='unsetopt CDABLE_VARS')
+assert rc == 2 and by_id["shell_options"]["status"] == "warn"
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='zmodload -F zsh/files +b:mv')
+assert rc == 1 and by_id["builtin_hygiene"]["status"] == "fail"
+
+# 13. Shadowed shortcode + manual hash -d drift + bijection mismatch + stale ZNAV_PWD_CODE
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='alias cr="echo shadow"')
+assert rc == 2 and by_id["bijection_and_projections"]["status"] == "warn"
+assert "shadowed" in by_id["bijection_and_projections"]["message"]
+
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='hash -d cr="/tmp"')
+assert rc == 2 and by_id["bijection_and_projections"]["status"] == "warn"
+assert "drifted" in by_id["bijection_and_projections"]["message"]
+
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='unset "_ZNAV_CODE2DIR[cr]"')
+assert rc == 1 and by_id["bijection_and_projections"]["status"] == "fail"
+
+# 14. Dead tracked directory (including /Volumes/* caution) -> WARN (rc=2)
+d_dead = make_clean_data("dead_dir")
+with (d_dead / "db.tsv").open("a", encoding="utf-8") as fh:
+    fh.write("S 1700000010.0 $'/Volumes/UnmountedDrive/Project'\n")
+rc, obj, by_id = parse_doc(d_dead)
+assert rc == 2 and by_id["tracked_dirs_liveness"]["status"] == "warn"
+assert "/Volumes/" in by_id["tracked_dirs_liveness"]["message"]
+assert "/Volumes/" in by_id["tracked_dirs_liveness"]["remediation"]
+
+# 15. P10k unwrapped -> WARN (rc=2); stash leak -> FAIL (rc=1); clean wrapped P10k -> PASS (rc=0)
+rc, obj, by_id = parse_doc(
+    d_ok,
+    extra_zsh='prompt_dir() { :; }; p10k() { :; }; typeset -ga POWERLEVEL9K_LEFT_PROMPT_ELEMENTS=(dir vcs)',
+)
+assert rc == 2 and by_id["p10k_integration"]["status"] == "warn"
+assert "prompt_dir is not wrapped" in by_id["p10k_integration"]["message"]
+
+rc, obj, by_id = parse_doc(d_ok, extra_zsh='_ZNAV_P10K_STASH_DEPTH=1')
+assert rc == 1 and by_id["p10k_integration"]["status"] == "fail"
+
+rc, obj, by_id = parse_doc(
+    d_ok,
+    extra_zsh='prompt_dir() { :; }; p10k() { :; }; typeset -ga POWERLEVEL9K_LEFT_PROMPT_ELEMENTS=(dir vcs); _znav_p10k_setup',
+)
+assert rc == 0 and by_id["p10k_integration"]["status"] == "pass"
+
+# 16. Stale .zwc bytecode, partial compile & *.zwc.old (isolated plugin copy in sandbox; never touches repo .zwc!)
+sb_plug = s19 / "bc_plugin"
+(sb_plug / "functions").mkdir(parents=True, exist_ok=True)
+(sb_plug / "znav.plugin.zsh").write_text("# stub\n", encoding="utf-8")
+(sb_plug / "functions" / "znav").write_text("# stub\n", encoding="utf-8")
+# Append sb_plug/functions AFTER real repo functions/ so `znav` autoloads the real command
+bc_extra = f'ZNAV_PLUGIN_DIR={str(sb_plug)!r}; fpath=($fpath {str(sb_plug / "functions")!r})'
+# Uncompiled -> INFO (rc=0)
+rc, obj, by_id = parse_doc(d_ok, extra_zsh=bc_extra)
+assert rc == 0 and by_id["bytecode_freshness"]["status"] == "info"
+# Stale .zwc + partial compile -> WARN (rc=2)
+zwc = sb_plug / "znav.plugin.zsh.zwc"
+zwc.write_bytes(b"zwc")
+os.utime(zwc, (1700000000, 1700000000))
+os.utime(sb_plug / "znav.plugin.zsh", (1700000500, 1700000500))
+rc, obj, by_id = parse_doc(d_ok, extra_zsh=bc_extra)
+assert rc == 2 and by_id["bytecode_freshness"]["status"] == "warn"
+assert "older than" in by_id["bytecode_freshness"]["message"]
+assert "partially compiled" in by_id["bytecode_freshness"]["message"]
+# Fresh .zwc on both files + leftover .zwc.old -> WARN (rc=2), then remove .zwc.old -> PASS (rc=0)
+zwc2 = sb_plug / "functions" / "znav.zwc"
+zwc2.write_bytes(b"zwc")
+os.utime(zwc, (1700000900, 1700000900))
+os.utime(zwc2, None)
+zwc_old = sb_plug / "znav.plugin.zsh.zwc.old"
+zwc_old.write_bytes(b"old")
+rc, obj, by_id = parse_doc(d_ok, extra_zsh=bc_extra)
+assert rc == 2 and by_id["bytecode_freshness"]["status"] == "warn"
+assert "zwc.old" in by_id["bytecode_freshness"]["message"]
+zwc_old.unlink()
+rc, obj, by_id = parse_doc(d_ok, extra_zsh=bc_extra)
+assert rc == 0 and by_id["bytecode_freshness"]["status"] == "pass"
+
+# 17. macOS LaunchAgent drift (Darwin)
+if sys.platform == "darwin":
+    mac_home = s19 / "mac_home"
+    bin_dir = mac_home / ".local" / "bin"
+    la_dir = mac_home / "Library" / "LaunchAgents"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    la_dir.mkdir(parents=True, exist_ok=True)
+    mac_bin = bin_dir / "znav-finder"
+    mac_plist = la_dir / "io.github.dstadulis.zsh-znav.finder.plist"
+
+    # Half-installed (only binary) -> WARN
+    mac_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(mac_bin, 0o755)
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 2 and by_id["macos_shortcut"]["status"] == "warn"
+
+    # Valid binary + aligned plist -> PASS
+    plist_ok = f"""<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{mac_bin}</string>
+    <string>--plugin</string>
+    <string>{plugin}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ZNAV_ZSH</key>
+    <string>/bin/zsh</string>
+  </dict>
+</dict></plist>
+"""
+    mac_plist.write_text(plist_ok, encoding="utf-8")
+    os.utime(mac_bin, None)
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 0 and by_id["macos_shortcut"]["status"] == "pass", by_id["macos_shortcut"]
+
+    # Wrong repo --plugin -> WARN
+    other_plug = s19 / "other_repo" / "znav.plugin.zsh"
+    other_plug.parent.mkdir(parents=True, exist_ok=True)
+    other_plug.write_text("# other\n", encoding="utf-8")
+    mac_plist.write_text(plist_ok.replace(plugin, str(other_plug)), encoding="utf-8")
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 2 and by_id["macos_shortcut"]["status"] == "warn"
+    assert "different repo" in by_id["macos_shortcut"]["message"]
+
+    # Bad ZNAV_ZSH -> WARN
+    mac_plist.write_text(plist_ok.replace("/bin/zsh", "/nonexistent/zsh_missing"), encoding="utf-8")
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 2 and by_id["macos_shortcut"]["status"] == "warn"
+    assert "ZNAV_ZSH" in by_id["macos_shortcut"]["message"]
+
+    # Binary older than macos/znav-finder.swift -> WARN
+    mac_plist.write_text(plist_ok, encoding="utf-8")
+    os.utime(mac_bin, (1000000000, 1000000000))
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 2 and by_id["macos_shortcut"]["status"] == "warn"
+    assert "older than" in by_id["macos_shortcut"]["message"]
+    os.utime(mac_bin, None)
+
+    # Missing --plugin -> FAIL
+    mac_plist.write_text(
+        f"""<plist version="1.0"><dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{mac_bin}</string>
+  </array>
+</dict></plist>
+""",
+        encoding="utf-8",
+    )
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 1 and by_id["macos_shortcut"]["status"] == "fail"
+    assert "missing --plugin" in by_id["macos_shortcut"]["message"]
+
+    # Oversized >64KiB plist -> FAIL
+    mac_plist.write_text("<!-- " + ("x" * 70000) + " -->\n", encoding="utf-8")
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 1 and by_id["macos_shortcut"]["status"] == "fail"
+    assert "64KiB" in by_id["macos_shortcut"]["message"]
+
+    # Symlink plist -> FAIL
+    mac_plist.unlink()
+    mac_plist.symlink_to(other_plug)
+    rc, obj, by_id = parse_doc(d_ok, env_extra={"HOME": str(mac_home)})
+    assert rc == 1 and by_id["macos_shortcut"]["status"] == "fail"
+
+# 18. RFC 8259 JSON control-char / quotes / backslash / UTF-8 escaping + ANSI/BiDi human display sanitization
+d_sec = make_clean_data("json_san")
+evil_path = '/tmp/nonexistent_\x1b[31m_"\x08\x0c\x09\\_\u202e_日本'
+evil_zsh_q = "$'/tmp/nonexistent_\\x1b[31m_\"\\x08\\x0c\\x09\\\\_\\xe2\\x80\\xae_\\xe6\\x97\\xa5\\xe6\\x9c\\xac'"
+with (d_sec / "db.tsv").open("a", encoding="utf-8") as fh:
+    fh.write(f"S 1700000010.0 {evil_zsh_q}\n")
+rc_j, obj_j, by_id_j = parse_doc(d_sec, args="--json")
+assert rc_j == 2 and by_id_j["tracked_dirs_liveness"]["status"] == "warn"
+assert evil_path in by_id_j["tracked_dirs_liveness"]["message"]
+assert "日本" in by_id_j["tracked_dirs_liveness"]["message"]
+
+rc_h, out_h, err_h = run_doc(d_sec, args="")
+assert rc_h == 2 and err_h == ""
+assert "\x1b" not in out_h, f"Raw ANSI ESC leaked in human output: {out_h!r}"
+assert "\u202e" not in out_h, f"Raw BiDi RLO leaked in human output: {out_h!r}"
+assert "\\x1b[31m" in out_h and "\\u202e" in out_h and "日本" in out_h
+
+print("S19C_ALL_FAULTS_AND_JSON_OK")
+PYEOF
+  )
+  assert_true $? "Suite 19c (all 17 fault injections, exit codes 0/2/1, -q, RFC 8259 JSON & ANSI/BiDi sanitization) exited 0"
+  [[ $s19c_out == *"S19C_ALL_FAULTS_AND_JSON_OK"* ]] \
+    && pass "All 17 znav doctor checks, fault injections, exit codes (0/2/1), quiet mode, RFC 8259 JSON, and ANSI/BiDi sanitization verified" \
+    || fail "Suite 19c output: $s19c_out"
+}
+
+# ==============================================================================
 # HOST UNTOUCHED INVARIANT CHECK
 # ==============================================================================
 print -r -- "\n--- Host Safety Invariant Check ---"

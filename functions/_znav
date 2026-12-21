@@ -114,6 +114,7 @@ if (( CURRENT == 2 )); then
     'prune:remove deleted directories from database'
     'compile:zcompile plugin and autoload functions to bytecode'
     'init:configure AUTO_CD and CDABLE_VARS integration'
+    'doctor:run read-only diagnostics on storage, locks, hooks, and runtime'
     'help:display usage summary'
   )
   _describe -t commands 'znav subcommand' _subcmds
@@ -168,6 +169,16 @@ case $_sub in
       '--no-cmd:disable wrapper command function'
     )
     _describe -t options 'init option' _iopts && _rc=0
+    ;;
+  (doctor)
+    local -a _dopts=(
+      '-q:show only warnings and failures (silent when healthy)'
+      '--quiet:show only warnings and failures (silent when healthy)'
+      '--json:output machine-readable RFC 8259 JSON report'
+      '-h:display doctor help message'
+      '--help:display doctor help message'
+    )
+    _describe -t options 'doctor option' _dopts && _rc=0
     ;;
 esac
 

@@ -209,6 +209,7 @@ Full methodology, baseline configurations, and ergonomic breakdown: [`benchmarks
 | `znav prune` | Prune deleted directories from database and unhash stale `hash -d` entries |
 | `znav compile` | Bytecode-compile plugin files and `functions/*` into `.zwc` wordcode via `zcompile` |
 | `znav init [--auto-cd] [--no-cmd]` | Enable `AUTO_CD` + `CDABLE_VARS` and/or disable the wrapper command |
+| `znav doctor [-q] [--json]` | Run read-only, zero-fork diagnostics on storage hygiene, locks, hooks, P10k, and macOS shortcut |
 
 ### Environment / Shell Parameters
 | Parameter | Default | Meaning |
