@@ -19,18 +19,29 @@
   zmodload zsh/parameter
   zmodload -i zsh/system 2>/dev/null || true
   zmodload -i -F zsh/stat b:zstat 2>/dev/null || true
-  zmodload -F zsh/files b:zf_mv b:zf_mkdir b:zf_rm b:zf_rmdir
+  zmodload -F zsh/files b:zf_mv b:zf_mkdir b:zf_rm b:zf_rmdir b:zf_ln
 
   # Resolve plugin root and prepend functions/ to $fpath without forks or (%) nicechar mangling.
   local _plugin_src=${funcfiletrace[1]%:*}
   [[ -z $_plugin_src || ! -e $_plugin_src ]] && _plugin_src=$1
   typeset -g ZNAV_PLUGIN_DIR=${_plugin_src:A:h}
-  if (( ! ${fpath[(Ie)$ZNAV_PLUGIN_DIR/functions]} )); then
+  local _fidx=${fpath[(Ie)$ZNAV_PLUGIN_DIR/functions]}
+  if (( ! _fidx )); then
     fpath=("$ZNAV_PLUGIN_DIR/functions" $fpath)
   fi
 
   # Public configuration defaults (all user-overridable prior to or after sourcing).
-  typeset -g ZNAV_DATA_DIR=${ZNAV_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/znav}
+  # Honor XDG_DATA_HOME strictly per XDG Base Directory Spec v0.8 (must be non-empty & absolute).
+  if [[ -z ${ZNAV_DATA_DIR:-} ]]; then
+    local _xdg_data=${XDG_DATA_HOME:-}
+    if [[ -n $_xdg_data && $_xdg_data == /* ]]; then
+      typeset -g ZNAV_DATA_DIR="${_xdg_data%/}/znav"
+    else
+      typeset -g ZNAV_DATA_DIR="${HOME%/}/.local/share/znav"
+    fi
+  else
+    typeset -g ZNAV_DATA_DIR=$ZNAV_DATA_DIR
+  fi
   typeset -g ZNAV_HALF_LIFE=${ZNAV_HALF_LIFE:-259200.0}
   typeset -g ZNAV_MAX_NAMEDDIRS=${ZNAV_MAX_NAMEDDIRS:-256}
   typeset -g ZNAV_AVOID_COMMANDS=${ZNAV_AVOID_COMMANDS:-1}
@@ -63,6 +74,9 @@
   typeset -gi _ZNAV_LAST_AVOID_CMDS=-1
   typeset -gi _ZNAV_LAST_MAX_NAMEDDIRS=-1
   typeset -gi _ZNAV_P10K_AUTO_INJECTED=0
+  typeset -gi _ZNAV_P10K_STASH_DEPTH=0
+  typeset -gi _ZNAV_REPLAY_VALID=0
+  typeset -gi _ZNAV_REPLAY_DELETES=0
 } "$0"
 
 # ---------------------------------------------------------------------------
@@ -238,7 +252,9 @@ _znav_canon_path() {
 _znav_ensure_data_dir() {
   emulate -L zsh
   setopt extended_glob warn_create_global typeset_silent no_short_loops
-  [[ -d $ZNAV_DATA_DIR ]] || zf_mkdir -p -- "$ZNAV_DATA_DIR"
+  if [[ ! -d $ZNAV_DATA_DIR ]]; then
+    zf_mkdir -p -m 0700 -- "$ZNAV_DATA_DIR" 2>/dev/null || zf_mkdir -p -- "$ZNAV_DATA_DIR"
+  fi
 }
 
 _znav_update_pwd_code() {
@@ -641,7 +657,8 @@ _znav_is_reserved() {
   [[ -n ${ZNAV_CMD:-} && ${ZNAV_CMD} != none && $_k == $ZNAV_CMD ]] && return 0
 
   if [[ -n ${ZNAV_AVOID_COMMANDS:-} && ${ZNAV_AVOID_COMMANDS} != [+-]#0## ]]; then
-    if (( $+commands[$_k] || $+builtins[$_k] || $+functions[$_k] || $+aliases[$_k] || ${reswords[(Ie)$_k]} )); then
+    local _rw=${reswords[(Ie)$_k]}
+    if (( $+commands[$_k] || $+builtins[$_k] || $+functions[$_k] || $+aliases[$_k] || _rw )); then
       return 0
     fi
   fi
@@ -661,12 +678,15 @@ _znav_is_reserved() {
 
   # Check OS user via getpwnam tilde probe (cached; must run when $_k is not in $nameddirs)
   if (( $+_ZNAV_USER_CACHE[$_k] )); then
-    (( _ZNAV_USER_CACHE[$_k] )) && return 0 || return 1
+    [[ ${_ZNAV_USER_CACHE[$_k]} == 1 ]] && return 0 || return 1
   fi
 
   if (( ! $+nameddirs[$_k] )); then
-    local _t="~$_k"
-    local _exp=${~_t}
+    local _t="~$_k" _exp=""
+    {
+      setopt local_options no_extended_glob no_bare_glob_qual no_brace_ccl no_bad_pattern null_glob no_nomatch
+      _exp=${~_t}
+    }
     if [[ $_exp != $_t ]]; then
       _ZNAV_USER_CACHE[$_k]=1
       return 0
@@ -977,6 +997,7 @@ _znav_wal_append() {
   float -E 17 _ts=$2
   _znav_ensure_data_dir
   local _wal="$ZNAV_DATA_DIR/wal.log"
+  [[ -L $_wal ]] && return 1
   local _ts_str
   builtin printf -v _ts_str '%.17g' $_ts
   builtin print -r -- "${_kind} ${_ts_str} ${(qqqq)_d}" >> "$_wal"
@@ -990,52 +1011,79 @@ _znav_wal_append() {
 
 _znav_replay_into_tmp() {
   # Replays a db.tsv or wal.log file ($1) directly into _ZNAV_TMP_MAP (safe for all path chars).
-  # Sets REPLY to processed line count.
+  # Sets REPLY to processed line count, _ZNAV_REPLAY_VALID to valid applied record count,
+  # and _ZNAV_REPLAY_DELETES to explicit delete (D) record count.
+  # Returns 0 if file does not exist or was opened & read cleanly; returns 1 on symlink/read error.
   emulate -L zsh
   setopt extended_glob warn_create_global typeset_silent no_short_loops no_multibyte
   local LC_ALL=C
   local _file=$1
-  [[ -r $_file ]] || { REPLY=0; return 0; }
+  _ZNAV_REPLAY_VALID=0
+  _ZNAV_REPLAY_DELETES=0
+  if [[ ! -e $_file ]]; then
+    REPLY=0
+    return 0
+  fi
+  if [[ ! -f $_file || -L $_file || ! -r $_file ]]; then
+    REPLY=0
+    return 1
+  fi
 
-  integer _lines=0
+  integer _lines=0 _valid=0 _deletes=0
   local _kind _ts_s _qpath _d
   float -E 17 _val
-  while IFS=$' \t' read -r _kind _ts_s _qpath; do
-    [[ -z $_kind || $_kind == \#* ]] && continue
-    (( _lines++ ))
-    [[ -z $_qpath ]] && continue
-    _znav_unquote_path "$_qpath"
-    _d=$REPLY
-    [[ -z $_d ]] && continue
-    case $_kind in
-      (S)
-        [[ $_ts_s == [+-]#(<->|<->.<->|<->.|.<->)([eE][+-]#<->|) ]] || continue
-        (( _val = _ts_s ))
-        (( _val > -1.7e308 && _val < 1.7e308 )) || continue
-        _ZNAV_TMP_MAP[$_d]=$_val
-        ;;
-      (I)
-        [[ $_ts_s == [+-]#(<->|<->.<->|<->.|.<->)([eE][+-]#<->|) ]] || continue
-        if [[ -z ${_ZNAV_TMP_MAP[$_d]+x} ]]; then
+  if ! {
+    while IFS=$' \t' read -r _kind _ts_s _qpath || [[ -n $_kind ]]; do
+      [[ -z $_kind || $_kind == \#* ]] && continue
+      (( _lines++ ))
+      [[ -z $_qpath ]] && continue
+      _znav_unquote_path "$_qpath"
+      _d=$REPLY
+      [[ -z $_d ]] && continue
+      case $_kind in
+        (S)
+          [[ $_ts_s == [+-]#(<->|<->.<->|<->.|.<->)([eE][+-]#<->|) ]] || continue
           (( _val = _ts_s ))
           (( _val > -1.7e308 && _val < 1.7e308 )) || continue
           _ZNAV_TMP_MAP[$_d]=$_val
-        fi
-        ;;
-      (V)
-        [[ $_ts_s == [+-]#(<->|<->.<->|<->.|.<->)([eE][+-]#<->|) ]] || continue
-        (( _val = _ts_s ))
-        (( _val > -1.7e308 && _val < 1.7e308 )) || continue
-        _znav_lse_fold_tmp "$_d" "$_val"
-        ;;
-      (D)
-        if [[ -n ${_ZNAV_TMP_MAP[$_d]+x} ]]; then
-          _ZNAV_TMP_MAP=("${(@kv)_ZNAV_TMP_MAP[(I)^${(b)_d}]}")
-        fi
-        ;;
-    esac
-  done < "$_file"
+          (( _valid++ ))
+          ;;
+        (I)
+          [[ $_ts_s == [+-]#(<->|<->.<->|<->.|.<->)([eE][+-]#<->|) ]] || continue
+          (( _val = _ts_s ))
+          (( _val > -1.7e308 && _val < 1.7e308 )) || continue
+          if [[ -z ${_ZNAV_TMP_MAP[$_d]+x} ]]; then
+            _ZNAV_TMP_MAP[$_d]=$_val
+          fi
+          (( _valid++ ))
+          ;;
+        (V)
+          [[ $_ts_s == [+-]#(<->|<->.<->|<->.|.<->)([eE][+-]#<->|) ]] || continue
+          (( _val = _ts_s ))
+          (( _val > -1.7e308 && _val < 1.7e308 )) || continue
+          _znav_lse_fold_tmp "$_d" "$_val"
+          (( _valid++ ))
+          ;;
+        (D)
+          if [[ -n ${_ZNAV_TMP_MAP[$_d]+x} ]]; then
+            _ZNAV_TMP_MAP=("${(@kv)_ZNAV_TMP_MAP[(I)^${(b)_d}]}")
+          fi
+          (( _valid++ ))
+          (( _deletes++ ))
+          ;;
+      esac
+    done
+    true
+  } < "$_file" 2>/dev/null; then
+    REPLY=0
+    _ZNAV_REPLAY_VALID=0
+    _ZNAV_REPLAY_DELETES=0
+    return 1
+  fi
   REPLY=$_lines
+  _ZNAV_REPLAY_VALID=$_valid
+  _ZNAV_REPLAY_DELETES=$_deletes
+  return 0
 }
 
 _znav_load_db() {
@@ -1047,22 +1095,68 @@ _znav_load_db() {
   _ZNAV_ALL_DIRTY=1
 
   [[ -d $ZNAV_DATA_DIR ]] || return 0
-  typeset -gA _ZNAV_TMP_MAP=()
-  _znav_replay_into_tmp "$ZNAV_DATA_DIR/db.tsv"
-  if [[ -r "$ZNAV_DATA_DIR/wal.compacting" ]]; then
-    _znav_replay_into_tmp "$ZNAV_DATA_DIR/wal.compacting"
-  fi
-  if [[ -r "$ZNAV_DATA_DIR/wal.log" ]]; then
-    _znav_replay_into_tmp "$ZNAV_DATA_DIR/wal.log"
-    _ZNAV_WAL_LINES=$REPLY
-  fi
+  local _db="$ZNAV_DATA_DIR/db.tsv"
+  local _bak="$ZNAV_DATA_DIR/db.tsv.bak"
+  local _wal="$ZNAV_DATA_DIR/wal.log"
+  local -a _st1=() _st2=() _wcomps=()
+  local _wc _sig1="" _sig2=""
+  integer _attempt=0 _wal_lines=0 _db_ok=0
+
+  # Snapshot-consistent load: retry if concurrent compaction swaps db.tsv mid-read
+  # (prevents missing entries rotated out of wal.compacting* after reading old db.tsv).
+  while (( _attempt < 3 )); do
+    (( _attempt++ ))
+    typeset -gA _ZNAV_TMP_MAP=()
+    _wal_lines=0
+    _sig1=""
+    _sig2=""
+    _st1=()
+    _st2=()
+    if (( $+builtins[zstat] )) && zstat -A _st1 +inode +mtime +size -- "$_db" 2>/dev/null; then
+      _sig1="${_st1[1]:-0}:${_st1[2]:-0}:${_st1[3]:-0}"
+    fi
+
+    _db_ok=0
+    if [[ -f $_db && ! -L $_db && -s $_db ]]; then
+      if _znav_replay_into_tmp "$_db" && (( _ZNAV_REPLAY_VALID > 0 )); then
+        _db_ok=1
+      fi
+    fi
+    # Self-heal from last-known-good db.tsv.bak if db.tsv is missing, empty, or corrupt
+    if (( !_db_ok )) && [[ -f $_bak && ! -L $_bak && -s $_bak ]]; then
+      _znav_replay_into_tmp "$_bak" 2>/dev/null || true
+    fi
+
+    _wcomps=("$ZNAV_DATA_DIR"/wal.compacting(N) "$ZNAV_DATA_DIR"/wal.compacting.*(N))
+    for _wc in "${(@o)_wcomps}"; do
+      if [[ -f $_wc && ! -L $_wc && -r $_wc ]]; then
+        _znav_replay_into_tmp "$_wc" 2>/dev/null || true
+        (( _wal_lines += REPLY ))
+      fi
+    done
+
+    if [[ -f $_wal && ! -L $_wal && -r $_wal ]]; then
+      _znav_replay_into_tmp "$_wal" 2>/dev/null || true
+      (( _wal_lines += REPLY ))
+    fi
+
+    if (( $+builtins[zstat] )) && zstat -A _st2 +inode +mtime +size -- "$_db" 2>/dev/null; then
+      _sig2="${_st2[1]:-0}:${_st2[2]:-0}:${_st2[3]:-0}"
+    fi
+    [[ $_sig1 == $_sig2 ]] && break
+  done
+
+  _ZNAV_WAL_LINES=$_wal_lines
   _ZNAV_SCORE=("${(@kv)_ZNAV_TMP_MAP}")
   unset _ZNAV_TMP_MAP
   _ZNAV_LAST_SCORE_COUNT=${#_ZNAV_SCORE}
 }
 
 _znav_compact_impl() {
-  # Atomic multi-shell-safe compaction using kernel mkdir lock + zf_mv rename.
+  # Crash-safe, race-free multi-shell compaction using kernel flock (zsh/system)
+  # + atomic-reclaim legacy compact.lock, unique WAL rotation (wal.compacting.<uid>),
+  # race-free 0600 sysopen snapshot staging, last-known-good db.tsv.bak backup,
+  # and post-commit WAL cleanup. Zero forks.
   # Optional $1=1 means opportunistic background call (skip quietly if locked).
   emulate -L zsh
   setopt extended_glob warn_create_global typeset_silent no_short_loops no_multibyte
@@ -1071,65 +1165,151 @@ _znav_compact_impl() {
   [[ ${1:-0} == <-> ]] && _opportunistic=$(( 10#${1:-0} ))
   _znav_ensure_data_dir
 
+  local _raw_stale=${ZNAV_LOCK_STALE_SECONDS:-60}
+  integer _stale_sec=60
+  [[ $_raw_stale == <-> ]] && _stale_sec=$(( 10#$_raw_stale ))
+  (( _stale_sec < 1 )) && _stale_sec=60
+
+  local _flock="$ZNAV_DATA_DIR/compact.flock"
   local _lock="$ZNAV_DATA_DIR/compact.lock"
-  if ! zf_mkdir -- "$_lock" 2>/dev/null; then
+  local _uid="${sysparams[pid]:-$$}.${EPOCHSECONDS}.${RANDOM}"
+  local _reclaim="$ZNAV_DATA_DIR/compact.lock.reclaim.${_uid}"
+  integer _have_flock=0 _flock_fd=-1 _have_dirlock=0 _lock_ino=0 _tmp_fd=-1
+  local _tmp="" _tmp_bak=""
+
+  # 0a. Primary kernel-backed mutex (auto-released on SIGKILL/crash, immune to sleep/wake races)
+  if (( $+builtins[zsystem] )) && zsystem supports flock 2>/dev/null; then
+    [[ -L $_flock ]] && return 1
+    if [[ ! -f $_flock ]]; then
+      if (( $+builtins[sysopen] )); then
+        integer _init_fd=-1
+        if sysopen -w -o creat,nofollow -m 600 -u _init_fd -- "$_flock" 2>/dev/null; then
+          exec {_init_fd}>&-
+        fi
+      else
+        : >> "$_flock" 2>/dev/null || return 0
+      fi
+    fi
+    [[ -f $_flock && ! -L $_flock ]] || return 1
     if (( _opportunistic )); then
-      # Reclaim a stale lock left behind by a crashed shell if older than
-      # ZNAV_LOCK_STALE_SECONDS (default 60s), using zero-fork zstat + EPOCHSECONDS.
-      local _raw_stale=${ZNAV_LOCK_STALE_SECONDS:-60}
-      integer _stale_sec=60
-      [[ $_raw_stale == <-> ]] && _stale_sec=$(( 10#$_raw_stale ))
-      (( _stale_sec < 1 )) && _stale_sec=60
+      zsystem flock -t 0 -f _flock_fd -- "$_flock" 2>/dev/null || return 0
+    else
+      zsystem flock -t 5 -f _flock_fd -- "$_flock" 2>/dev/null || return 0
+    fi
+    _have_flock=1
+  fi
+
+  {
+    # 0b. Backward-compatible compact.lock directory guard (atomic rename-to-reclaim, never TOCTOU rmdir)
+    if ! zf_mkdir -- "$_lock" 2>/dev/null; then
       local -a _lock_st=()
       if (( $+builtins[zstat] )) && zstat -A _lock_st +mtime -- "$_lock" 2>/dev/null; then
         integer _lock_mtime=${_lock_st[1]:-0}
         if (( _lock_mtime > 0 && (EPOCHSECONDS - _lock_mtime) >= _stale_sec )); then
-          zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
+          # Atomic rename ensures at most one contender reclaims a stale lock without
+          # deleting a sibling's freshly created compact.lock directory.
+          if zf_mv -- "$_lock" "$_reclaim" 2>/dev/null; then
+            zf_rmdir -- "$_reclaim" 2>/dev/null || zf_rm -rf -- "$_reclaim" 2>/dev/null || true
+          fi
           zf_mkdir -- "$_lock" 2>/dev/null || return 0
         else
+          # Active (fresh) lock held by another shell: respect it rather than corrupting state
           return 0
         fi
       else
         return 0
       fi
-    else
-      # Reclaim stale lock if holder crashed; retry once
-      zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
-      zf_mkdir -- "$_lock" 2>/dev/null || return 0
     fi
-  fi
-
-  {
-    local _db="$ZNAV_DATA_DIR/db.tsv"
-    local _wal="$ZNAV_DATA_DIR/wal.log"
-    local _wcomp="$ZNAV_DATA_DIR/wal.compacting"
-    local _tmp="$ZNAV_DATA_DIR/db.tsv.tmp.$$"
-
-    typeset -gA _ZNAV_TMP_MAP=()
-
-    # 1. Read committed snapshot from disk
-    if [[ -r $_db ]]; then
-      _znav_replay_into_tmp "$_db"
-    fi
-    # 2. Replay any leftover wal.compacting from an interrupted prior run
-    if [[ -r $_wcomp ]]; then
-      _znav_replay_into_tmp "$_wcomp"
-      zf_rm -f -- "$_wcomp" 2>/dev/null || true
-    fi
-    # 3. Atomically rotate active wal.log -> wal.compacting and replay
-    if [[ -f $_wal ]]; then
-      if zf_mv -f -- "$_wal" "$_wcomp" 2>/dev/null; then
-        _znav_replay_into_tmp "$_wcomp"
-      else
-        _znav_replay_into_tmp "$_wal"
+    _have_dirlock=1
+    if (( $+builtins[zstat] )); then
+      local -a _own_st=()
+      if zstat -A _own_st +inode -- "$_lock" 2>/dev/null; then
+        _lock_ino=${_own_st[1]:-0}
       fi
     fi
-    # 4. Also merge any in-memory entries if disk files were absent
-    if (( ${#_ZNAV_TMP_MAP} == 0 && ${#_ZNAV_SCORE} > 0 )); then
+
+    local _db="$ZNAV_DATA_DIR/db.tsv"
+    local _bak="$ZNAV_DATA_DIR/db.tsv.bak"
+    local _wal="$ZNAV_DATA_DIR/wal.log"
+    local _wrot="$ZNAV_DATA_DIR/wal.compacting.${_uid}"
+    _tmp="$ZNAV_DATA_DIR/db.tsv.tmp.${_uid}"
+    _tmp_bak="$ZNAV_DATA_DIR/db.tsv.bak.tmp.${_uid}"
+
+    typeset -gA _ZNAV_TMP_MAP=()
+    integer _db_had_data=0 _db_valid=0 _saw_deletes=0
+    local -a _replayed_wcomps=()
+
+    # 1. Read committed snapshot from disk (fail closed on I/O error; self-heal via db.tsv.bak)
+    if [[ -e $_db ]]; then
+      [[ -s $_db ]] && _db_had_data=1
+      if ! _znav_replay_into_tmp "$_db"; then
+        if [[ -f $_bak && ! -L $_bak && -s $_bak ]] && _znav_replay_into_tmp "$_bak" && (( _ZNAV_REPLAY_VALID > 0 )); then
+          _db_valid=$_ZNAV_REPLAY_VALID
+        else
+          unset _ZNAV_TMP_MAP
+          return 1
+        fi
+      else
+        _db_valid=$_ZNAV_REPLAY_VALID
+        if (( _db_had_data && _db_valid == 0 )); then
+          if [[ -f $_bak && ! -L $_bak && -s $_bak ]] && _znav_replay_into_tmp "$_bak" && (( _ZNAV_REPLAY_VALID > 0 )); then
+            _db_valid=$_ZNAV_REPLAY_VALID
+          fi
+        fi
+      fi
+    elif [[ -f $_bak && ! -L $_bak && -s $_bak ]]; then
+      if _znav_replay_into_tmp "$_bak" && (( _ZNAV_REPLAY_VALID > 0 )); then
+        _db_had_data=1
+        _db_valid=$_ZNAV_REPLAY_VALID
+      fi
+    fi
+
+    # 2. Replay any leftover wal.compacting / wal.compacting.* from interrupted prior runs.
+    #    CRITICAL: Keep them intact on disk until AFTER the new db.tsv is atomically renamed!
+    local -a _prev_wcomps=("$ZNAV_DATA_DIR"/wal.compacting(N) "$ZNAV_DATA_DIR"/wal.compacting.*(N))
+    local _pwc
+    for _pwc in "${(@o)_prev_wcomps}"; do
+      if [[ -f $_pwc && ! -L $_pwc && -r $_pwc ]]; then
+        if ! _znav_replay_into_tmp "$_pwc"; then
+          unset _ZNAV_TMP_MAP
+          return 1
+        fi
+        (( _saw_deletes += _ZNAV_REPLAY_DELETES ))
+        _replayed_wcomps+=("$_pwc")
+      fi
+    done
+
+    # 3. Atomically rotate active wal.log -> unique wal.compacting.<uid> and replay
+    if [[ -f $_wal && ! -L $_wal ]]; then
+      if zf_mv -f -- "$_wal" "$_wrot" 2>/dev/null; then
+        if ! _znav_replay_into_tmp "$_wrot"; then
+          unset _ZNAV_TMP_MAP
+          return 1
+        fi
+        (( _saw_deletes += _ZNAV_REPLAY_DELETES ))
+        _replayed_wcomps+=("$_wrot")
+      else
+        if ! _znav_replay_into_tmp "$_wal"; then
+          unset _ZNAV_TMP_MAP
+          return 1
+        fi
+        (( _saw_deletes += _ZNAV_REPLAY_DELETES ))
+      fi
+    fi
+
+    # 4. Also merge any in-memory entries if disk files were absent (without reviving explicit deletes)
+    if (( ${#_ZNAV_TMP_MAP} == 0 && _saw_deletes == 0 && ${#_ZNAV_SCORE} > 0 )); then
       _ZNAV_TMP_MAP=("${(@kv)_ZNAV_SCORE}")
     fi
 
-    # 5. Write deterministic snapshot and atomically rename into place
+    # Fail-closed guard: never replace a non-empty db.tsv with an empty file unless
+    # explicit delete (D) tombstones were actually replayed.
+    if (( _db_had_data && ${#_ZNAV_TMP_MAP} == 0 && _saw_deletes == 0 )); then
+      unset _ZNAV_TMP_MAP
+      return 1
+    fi
+
+    # 5. Write deterministic snapshot via race-free 0600 sysopen and verify before rename
     local -a _out_lines=()
     local _d _raw_v _val_s
     float -E 17 _v
@@ -1140,18 +1320,63 @@ _znav_compact_impl() {
       _out_lines+=("S ${_val_s} ${(qqqq)_d}")
     done
 
-    if (( ${#_out_lines} > 0 )); then
-      builtin print -rl -- "${_out_lines[@]}" > "$_tmp"
+    integer _write_ok=0
+    if (( $+builtins[sysopen] )); then
+      if sysopen -w -o creat,excl,nofollow -m 600 -u _tmp_fd -- "$_tmp" 2>/dev/null; then
+        if (( ${#_out_lines} > 0 )); then
+          builtin print -u $_tmp_fd -rl -- "${_out_lines[@]}" && _write_ok=1
+        else
+          _write_ok=1
+        fi
+        exec {_tmp_fd}>&-
+        _tmp_fd=-1
+      fi
     else
-      : > "$_tmp"
+      if [[ ! -e $_tmp && ! -L $_tmp ]]; then
+        setopt local_options no_clobber
+        if (( ${#_out_lines} > 0 )); then
+          builtin print -rl -- "${_out_lines[@]}" > "$_tmp" && _write_ok=1
+        else
+          : > "$_tmp" && _write_ok=1
+        fi
+        setopt local_options clobber
+      fi
     fi
-    zf_mv -f -- "$_tmp" "$_db"
-    [[ -f $_wcomp ]] && zf_rm -f -- "$_wcomp" 2>/dev/null || true
+
+    if (( !_write_ok )) || [[ ! -f $_tmp || -L $_tmp ]]; then
+      unset _ZNAV_TMP_MAP
+      return 1
+    fi
+    if (( ${#_out_lines} > 0 )) && [[ ! -s $_tmp ]]; then
+      unset _ZNAV_TMP_MAP
+      return 1
+    fi
+
+    # Preserve previous non-empty committed db.tsv as a separate-inode backup via O(1) hardlink
+    if (( ${#_out_lines} > 0 && _db_valid > 0 )) && [[ -f $_db && ! -L $_db && -s $_db && $+builtins[zf_ln] ]]; then
+      if zf_ln -- "$_db" "$_tmp_bak" 2>/dev/null; then
+        zf_mv -f -- "$_tmp_bak" "$_bak" 2>/dev/null || zf_rm -f -- "$_tmp_bak" 2>/dev/null || true
+      fi
+    fi
+
+    if ! zf_mv -f -- "$_tmp" "$_db" 2>/dev/null; then
+      unset _ZNAV_TMP_MAP
+      return 1
+    fi
+
+    if (( ${#_out_lines} == 0 && _saw_deletes > 0 )); then
+      zf_rm -f -- "$_bak" 2>/dev/null || true
+    fi
+
+    # ONLY now that db.tsv is durably committed on disk, delete the replayed wal.compacting* files
+    for _pwc in "${_replayed_wcomps[@]}"; do
+      [[ -f $_pwc && ! -L $_pwc ]] && zf_rm -f -- "$_pwc" 2>/dev/null || true
+    done
 
     # 6. Replay any concurrent wal.log lines appended during steps 3-5
     integer _rem_wal=0
-    if [[ -r $_wal ]]; then
-      _znav_replay_into_tmp "$_wal"
+    if [[ -f $_wal && ! -L $_wal && -r $_wal ]]; then
+      _znav_replay_into_tmp "$_wal" 2>/dev/null || true
       _rem_wal=$REPLY
     fi
 
@@ -1161,7 +1386,23 @@ _znav_compact_impl() {
     _ZNAV_WAL_LINES=$_rem_wal
     _znav_rebuild_projections
   } always {
-    zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
+    (( _tmp_fd >= 0 )) && exec {_tmp_fd}>&- 2>/dev/null || true
+    [[ -n $_tmp && -f $_tmp && ! -L $_tmp ]] && zf_rm -f -- "$_tmp" 2>/dev/null || true
+    [[ -n $_tmp_bak && -f $_tmp_bak && ! -L $_tmp_bak ]] && zf_rm -f -- "$_tmp_bak" 2>/dev/null || true
+    [[ -d $_reclaim && ! -L $_reclaim ]] && { zf_rmdir -- "$_reclaim" 2>/dev/null || zf_rm -rf -- "$_reclaim" 2>/dev/null || true; }
+    if (( _have_dirlock )); then
+      local -a _cur_lst=()
+      if (( _lock_ino > 0 && $+builtins[zstat] )) && zstat -A _cur_lst +inode -- "$_lock" 2>/dev/null; then
+        if (( ${_cur_lst[1]:-0} == _lock_ino )); then
+          zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
+        fi
+      else
+        zf_rmdir -- "$_lock" 2>/dev/null || zf_rm -rf -- "$_lock" 2>/dev/null || true
+      fi
+    fi
+    if (( _have_flock && _flock_fd >= 0 )); then
+      zsystem flock -u $_flock_fd 2>/dev/null || true
+    fi
   }
 }
 
@@ -1225,7 +1466,8 @@ _znav_matches_primary() {
   if (( $# == 1 )); then
     local _q1=$1
     _znav_candidates_finite "$_d"
-    if (( ${reply[(Ie)$_q1]} )); then
+    local _ridx=${reply[(Ie)$_q1]}
+    if (( _ridx )); then
       return 0
     fi
   fi
@@ -1386,8 +1628,13 @@ _znav_seed_roots() {
 
 _znav_p10k_stash_nameddirs() {
   # Temporarily removes znav-owned entries from $nameddirs (preserving manual user hash -d).
+  # Reentrancy-safe via _ZNAV_P10K_STASH_DEPTH so nested prompt_dir calls never clobber saved state.
   emulate -L zsh
   setopt extended_glob warn_create_global typeset_silent no_short_loops
+  (( _ZNAV_P10K_STASH_DEPTH++ ))
+  if (( _ZNAV_P10K_STASH_DEPTH > 1 )); then
+    return 0
+  fi
   _ZNAV_P10K_SAVED_ND=()
   local _k _v
   for _k _v in "${(@kv)_ZNAV_OWNED_NAMEDDIRS}"; do
@@ -1401,9 +1648,15 @@ _znav_p10k_stash_nameddirs() {
 }
 
 _znav_p10k_unstash_nameddirs() {
-  # Unconditionally restores stashed znav-owned entries into $nameddirs.
+  # Unconditionally restores stashed znav-owned entries into $nameddirs on outermost unwind.
   emulate -L zsh
   setopt extended_glob warn_create_global typeset_silent no_short_loops
+  if (( _ZNAV_P10K_STASH_DEPTH > 0 )); then
+    (( _ZNAV_P10K_STASH_DEPTH-- ))
+  fi
+  if (( _ZNAV_P10K_STASH_DEPTH > 0 )); then
+    return 0
+  fi
   if (( ${#_ZNAV_P10K_SAVED_ND} > 0 )); then
     local -a _pairs=()
     local _k _v

@@ -547,8 +547,8 @@ case $_subcmd in
     _znav_candidates_finite "$_target"
     local -a _cands=("${reply[@]}")
     _znav_tier5_stem "$_target"
-    local _stem=$REPLY
-    (( ${_cands[(Ie)$_stem]} == 0 )) && _cands+=("$_stem")
+    local _stem=$REPLY _sidx=${_cands[(Ie)$_stem]}
+    (( _sidx == 0 )) && _cands+=("$_stem")
     _cands+=("${_stem}_2")
 
     local _c _owner _assigned_cur=${_ZNAV_DIR2CODE[$_target]:-}
@@ -571,7 +571,7 @@ case $_subcmd in
       elif (( _e_avoid && $+commands[$_c] )); then
         _znav_sanitize_display "${commands[$_c]}"
         builtin printf '  %2d. %-16s -> skipped (reserved: external command %s)\n' $_cidx "$_c" "$REPLY"
-      elif (( _e_avoid && ( $+builtins[$_c] || $+functions[$_c] || $+aliases[$_c] || ${reswords[(Ie)$_c]} ) )); then
+      elif (( _e_avoid && ( $+builtins[$_c] || $+functions[$_c] || $+aliases[$_c] ) )) || [[ $_e_avoid == 1 && ${reswords[(Ie)$_c]} != 0 ]]; then
         builtin printf '  %2d. %-16s -> skipped (reserved: shell builtin/function/alias/keyword)\n' $_cidx "$_c"
       elif (( $+nameddirs[$_c] && !$+_ZNAV_OWNED_NAMEDDIRS[$_c] )); then
         _znav_sanitize_display "${nameddirs[$_c]}"

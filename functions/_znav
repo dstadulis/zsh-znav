@@ -2,7 +2,8 @@
 # _znav — Pure-Zsh Completion for znav & j (Zero Forks)
 
 emulate -L zsh
-setopt extended_glob warn_create_global typeset_silent no_short_loops
+(( $+_comp_options )) && setopt local_options "${_comp_options[@]}"
+setopt local_options extended_glob warn_create_global typeset_silent no_short_loops
 
 _znav_complete_codes() {
   emulate -L zsh

@@ -3513,6 +3513,208 @@ print -r -- "\n--- Suite 17: Stale WAL Lock Reclamation, znav open & macOS Globa
 }
 
 # ==============================================================================
+# SUITE 18: Crash-Safe Compaction, Concurrent Lock Contention, Backup Self-Healing,
+#           Symlink Safety, P10k Reentrancy & XDG Spec Validation
+# ==============================================================================
+print -r -- "\n--- Suite 18: Crash-Safe Compaction, Backup Self-Healing & XDG ---"
+() {
+  local s18="$SANDBOX_ROOT/suite18"
+  local s18_home="$s18/home"
+  local s18_data="$s18/data"
+  zf_mkdir -p "$s18_home/CODE.REPOSITORIES" "$s18_home/SCRIPTS.REPO" "$s18_home/WORK.PROJECTS" "$s18_data"
+  local exp_h=${s18_home:A}
+
+  # 18a. 8-way concurrent stale-lock reclamation + multi-wal.compacting preservation
+  print -r -- "S 1700000100.0 ${(qqqq):-$exp_h/CODE.REPOSITORIES}" > "$s18_data/db.tsv"
+  print -r -- "V 1700000200.0 ${(qqqq):-$exp_h/CODE.REPOSITORIES}" > "$s18_data/wal.compacting"
+  print -r -- "V 1700000300.0 ${(qqqq):-$exp_h/SCRIPTS.REPO}" > "$s18_data/wal.compacting.99999.1700000300.1"
+  print -r -- "V 1700000400.0 ${(qqqq):-$exp_h/WORK.PROJECTS}" > "$s18_data/wal.log"
+  zf_mkdir -- "$s18_data/compact.lock"
+  /usr/bin/touch -A -000200 "$s18_data/compact.lock"
+
+  setopt local_options NO_BG_NICE
+  local -a pids=()
+  integer i
+  for (( i = 1; i <= 8; i++ )); do
+    HOME="$exp_h" ZNAV_DATA_DIR="$s18_data" ZNAV_AUTO_SEED=0 ZNAV_LOCK_STALE_SECONDS=60 \
+      /bin/zsh -dfi +Z +m -c '
+        PROMPT="" RPROMPT=""
+        source "$1" || exit 11
+        _znav_compact_impl 1 || exit 12
+      ' _ "$PLUGIN_FILE" >/dev/null 2>&1 &
+    pids+=($!)
+  done
+  local pid
+  for pid in "${pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+
+  local s18a_out
+  s18a_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s18_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 11
+      local -a leftovers=("$ZNAV_DATA_DIR"/wal.compacting*(N) "$ZNAV_DATA_DIR"/db.tsv.tmp.*(N) "$ZNAV_DATA_DIR"/compact.lock*(N/))
+      (( ${#leftovers} == 0 )) || { print -r -- "LEFTOVERS:${leftovers[*]}"; exit 12; }
+      [[ ${nameddirs[cr]:-} == "$HOME/CODE.REPOSITORIES" ]] || { print -r -- "CR_MISSING:${nameddirs[cr]:-}"; exit 13; }
+      [[ ${nameddirs[sr]:-} == "$HOME/SCRIPTS.REPO" ]] || { print -r -- "SR_MISSING:${nameddirs[sr]:-}"; exit 14; }
+      [[ ${nameddirs[wp]:-} == "$HOME/WORK.PROJECTS" ]] || { print -r -- "WP_MISSING:${nameddirs[wp]:-}"; exit 15; }
+      print -r -- "S18A_OK"
+    ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 18a 8-way concurrent stale-lock compaction check exited 0"
+  [[ $s18a_out == *"S18A_OK"* ]] \
+    && pass "8-way concurrent stale-lock compaction preserves db.tsv + multiple wal.compacting* + wal.log with 0 leftovers" \
+    || fail "Suite 18a output: $s18a_out"
+
+  # 18b. Separate-inode db.tsv.bak self-healing on in-place truncation + fail-closed unreadable db.tsv + full prune cleanup
+  local s18b_data="$s18/data_bak"
+  zf_mkdir -p "$s18b_data"
+  local s18b_out
+  s18b_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s18b_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      zmodload -F zsh/stat b:zstat
+      source "$1" || exit 21
+      cd "$HOME/CODE.REPOSITORIES" || exit 22
+      znav compact || exit 23
+      cd "$HOME/SCRIPTS.REPO" || exit 24
+      znav compact || exit 25
+      # db.tsv and db.tsv.bak must exist on SEPARATE inodes
+      [[ -s "$ZNAV_DATA_DIR/db.tsv" && -s "$ZNAV_DATA_DIR/db.tsv.bak" ]] || { print -r -- "BAK_MISSING"; exit 26; }
+      local -a st_db=() st_bak=()
+      zstat -A st_db +inode -- "$ZNAV_DATA_DIR/db.tsv"
+      zstat -A st_bak +inode -- "$ZNAV_DATA_DIR/db.tsv.bak"
+      [[ ${st_db[1]} != ${st_bak[1]} ]] || { print -r -- "SAME_INODE"; exit 27; }
+      print -r -- "INODES_DISTINCT"
+    ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 18b backup inode setup exited 0"
+  [[ $s18b_out == *"INODES_DISTINCT"* ]] \
+    && pass "Compaction maintains last-known-good db.tsv.bak on a separate inode from db.tsv" \
+    || fail "Suite 18b backup setup output: $s18b_out"
+
+  # Simulate catastrophic in-place truncation of db.tsv to 0 bytes + 1 new WAL visit (e.g. cd ~)
+  : > "$s18b_data/db.tsv"
+  print -r -- "V 1700000900.0 ${(qqqq):-$exp_h}" > "$s18b_data/wal.log"
+  local s18b_heal
+  s18b_heal=$(HOME="$exp_h" ZNAV_DATA_DIR="$s18b_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 31
+      [[ ${nameddirs[cr]:-} == "$HOME/CODE.REPOSITORIES" ]] || { print -r -- "HEAL_CR_MISSING:${nameddirs[cr]:-}"; exit 32; }
+      znav compact || exit 33
+      [[ -s "$ZNAV_DATA_DIR/db.tsv" ]] || { print -r -- "HEAL_DB_EMPTY"; exit 34; }
+      print -r -- "HEAL_OK"
+    ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 18b db.tsv.bak self-healing check exited 0"
+  [[ $s18b_heal == *"HEAL_OK"* ]] \
+    && pass "_znav_load_db and compaction automatically self-heal truncated db.tsv from db.tsv.bak (cr preserved)" \
+    || fail "Suite 18b self-heal output: $s18b_heal"
+
+  # Fail-closed test: unreadable db.tsv with no backup must NOT be overwritten during compaction
+  zf_rm -f -- "$s18b_data/db.tsv.bak"
+  print -r -- "V 1700001000.0 ${(qqqq):-$exp_h/PROJECTS}" > "$s18b_data/wal.log"
+  /bin/chmod 000 "$s18b_data/db.tsv"
+  local s18b_fc_rc=0
+  HOME="$exp_h" ZNAV_DATA_DIR="$s18b_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 41
+      _znav_compact_impl 1
+    ' _ "$PLUGIN_FILE" >/dev/null 2>&1 || s18b_fc_rc=$?
+  /bin/chmod 644 "$s18b_data/db.tsv"
+  if (( s18b_fc_rc != 0 )) && [[ -s "$s18b_data/db.tsv" && -s "$s18b_data/wal.log" ]]; then
+    pass "Compaction fails closed when non-empty db.tsv is unreadable (preserves db.tsv & wal.log)"
+  else
+    fail "Suite 18b fail-closed test failed (rc=$s18b_fc_rc)"
+  fi
+
+  # Explicit full prune must clear db.tsv.bak so deleted directories are NOT resurrected
+  local s18p_home="$s18/prune_home"
+  local s18p_data="$s18/prune_data"
+  zf_mkdir -p "$s18p_home/TEMP.ONE" "$s18p_home/TEMP.TWO" "$s18p_data"
+  local exp_ph=${s18p_home:A}
+  HOME="$exp_ph" ZNAV_DATA_DIR="$s18p_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 51
+      cd "$HOME/TEMP.ONE" && znav compact || exit 52
+      cd "$HOME/TEMP.TWO" && znav compact || exit 53
+      builtin cd -q /tmp || exit 54
+      zf_rmdir -- "$HOME/TEMP.ONE" "$HOME/TEMP.TWO" || exit 55
+      znav prune && znav compact || exit 56
+    ' _ "$PLUGIN_FILE" >/dev/null 2>&1
+  local s18p_check
+  s18p_check=$(HOME="$exp_ph" ZNAV_DATA_DIR="$s18p_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 57
+      print -r -- "COUNT:${#_ZNAV_SCORE}:BAK:$([[ -e $ZNAV_DATA_DIR/db.tsv.bak ]] && print 1 || print 0)"
+    ' _ "$PLUGIN_FILE" 2>&1)
+  assert_eq "$s18p_check" "COUNT:0:BAK:0" "Explicit full prune clears db.tsv.bak without resurrecting deleted dirs"
+
+  # 18c. _znav_zshexit compacts leftover wal.compacting.* even when wal.log is absent
+  local s18c_data="$s18/data_exit"
+  zf_mkdir -p "$s18c_data"
+  print -r -- "V 1700002000.0 ${(qqqq):-$exp_h/CODE.REPOSITORIES}" > "$s18c_data/wal.compacting.crash"
+  HOME="$exp_h" ZNAV_DATA_DIR="$s18c_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 61
+    ' _ "$PLUGIN_FILE" >/dev/null 2>&1
+  if [[ -s "$s18c_data/db.tsv" && ! -e "$s18c_data/wal.compacting.crash" ]]; then
+    pass "_znav_zshexit compacts leftover wal.compacting.* into db.tsv even without wal.log"
+  else
+    fail "Suite 18c leftover wal.compacting.crash was not compacted on shell exit"
+  fi
+
+  # 18d. Symlink refusal (wal.log & compact.flock) + p10k nested stash reentrancy + XDG_DATA_HOME validation
+  local s18d_data="$s18/data_sec"
+  local s18d_victim="$s18/victim_file"
+  zf_mkdir -p "$s18d_data"
+  print -r -- "SENTINEL" > "$s18d_victim"
+  /bin/ln -s "$s18d_victim" "$s18d_data/wal.log"
+  /bin/ln -s "$s18d_victim" "$s18d_data/compact.flock"
+  local s18d_out
+  s18d_out=$(HOME="$exp_h" ZNAV_DATA_DIR="$s18d_data" ZNAV_AUTO_SEED=0 \
+    /bin/zsh -dfi +Z +m -c '
+      PROMPT="" RPROMPT=""
+      source "$1" || exit 71
+      _znav_wal_append V 1700003000.0 "$HOME/CODE.REPOSITORIES" && exit 72
+      _znav_compact_impl 1 && exit 73
+      # Test nested p10k stash/unstash reentrancy
+      _ZNAV_OWNED_NAMEDDIRS[cr]="$HOME/CODE.REPOSITORIES"
+      builtin hash -d -- "cr=$HOME/CODE.REPOSITORIES"
+      _znav_p10k_stash_nameddirs
+      _znav_p10k_stash_nameddirs
+      [[ -z ${nameddirs[cr]:-} ]] || exit 74
+      _znav_p10k_unstash_nameddirs
+      [[ -z ${nameddirs[cr]:-} ]] || exit 75
+      _znav_p10k_unstash_nameddirs
+      [[ ${nameddirs[cr]:-} == "$HOME/CODE.REPOSITORIES" ]] || exit 76
+      print -r -- "S18D_OK"
+    ' _ "$PLUGIN_FILE" 2>&1)
+  assert_true $? "Suite 18d symlink refusal & p10k reentrancy shell exited 0"
+  [[ $s18d_out == *"S18D_OK"* && $(<"$s18d_victim") == "SENTINEL" ]] \
+    && pass "Symlink wal.log/compact.flock refused without clobbering target; nested p10k stash preserves nameddirs" \
+    || fail "Suite 18d output: $s18d_out"
+
+  # 18e. XDG_DATA_HOME strict absolute-path validation (v0.8)
+  local s18_xdg_abs="$s18/xdg_abs"
+  zf_mkdir -p "$s18_xdg_abs"
+  local xdg_out
+  xdg_out=$(HOME="$exp_h" ZNAV_AUTO_SEED=0 /bin/zsh -df -c '
+    local p="$1" abs="$2"
+    local r1 r2 r3
+    r1=$(unset ZNAV_DATA_DIR; XDG_DATA_HOME="$abs" /bin/zsh -df -c '\''ZNAV_AUTO_SEED=0; source "$1"; print -r -- "$ZNAV_DATA_DIR"'\'' _ "$p")
+    r2=$(unset ZNAV_DATA_DIR; XDG_DATA_HOME="relative/bad" /bin/zsh -df -c '\''ZNAV_AUTO_SEED=0; source "$1"; print -r -- "$ZNAV_DATA_DIR"'\'' _ "$p")
+    r3=$(unset ZNAV_DATA_DIR; XDG_DATA_HOME="" /bin/zsh -df -c '\''ZNAV_AUTO_SEED=0; source "$1"; print -r -- "$ZNAV_DATA_DIR"'\'' _ "$p")
+    print -r -- "$r1|$r2|$r3"
+  ' _ "$PLUGIN_FILE" "$s18_xdg_abs" 2>&1)
+  assert_eq "$xdg_out" "${s18_xdg_abs}/znav|${exp_h}/.local/share/znav|${exp_h}/.local/share/znav" \
+    "XDG_DATA_HOME accepts valid absolute path and rejects empty/relative overrides per XDG spec"
+}
+
+# ==============================================================================
 # HOST UNTOUCHED INVARIANT CHECK
 # ==============================================================================
 print -r -- "\n--- Host Safety Invariant Check ---"
