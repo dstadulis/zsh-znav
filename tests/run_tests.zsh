@@ -1325,6 +1325,16 @@ assert "pull_request" not in commit_if_block, (
     f"perf-autoupdate.yml auto-commit step must not push [skip ci] commits on pull_request: {commit_if_block}"
 )
 
+# Ensure every external GitHub Action in ci.yml & perf-autoupdate.yml is pinned to a 40-char SHA
+import re
+for wf_name, wf_raw in (("ci.yml", ci_raw), ("perf-autoupdate.yml", perf_raw)):
+    uses_lines = re.findall(r"^\s*uses:\s*(\S+)", wf_raw, flags=re.MULTILINE)
+    assert uses_lines, f"No uses: entries found in {wf_name}"
+    for u in uses_lines:
+        assert re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$", u), (
+            f"Unpinned action in {wf_name}: {u}"
+        )
+
 print("WORKFLOWS_OK")
 PYEOF
   )
@@ -2055,15 +2065,23 @@ try:
 except ImportError:
     pass
 
+import re
+for action_name in (
+    "actions/checkout",
+    "actions/configure-pages",
+    "actions/upload-pages-artifact",
+    "actions/deploy-pages",
+):
+    pat = rf"uses:\s*{re.escape(action_name)}@[0-9a-f]{{40}}\s+#\s*v\d+"
+    assert re.search(pat, pages_raw), f"Missing SHA-pinned '{action_name}' in pages.yml"
+
 for req in (
-    "actions/configure-pages@v5",
-    "actions/upload-pages-artifact@v3",
-    "actions/deploy-pages@v4",
     ".nojekyll",
     "pages: write",
     "id-token: write",
     "site/**",
     "benchmarks/results.json",
+    "persist-credentials: false",
 ):
     assert req in pages_raw, f"Missing '{req}' in pages.yml"
 
@@ -2073,7 +2091,7 @@ PYEOF
   )
   assert_true $? "Suite 15c (pages.yml YAML & deployment workflow validation) exited 0"
   [[ $out_15c == *"PAGES_WORKFLOW_OK"* ]] \
-    && pass "pages.yml & perf-autoupdate.yml validated (configure-pages@v5, upload-pages-artifact@v3, deploy-pages@v4, .nojekyll)" \
+    && pass "pages.yml & perf-autoupdate.yml validated (SHA-pinned checkout/configure-pages/upload-pages-artifact/deploy-pages, .nojekyll)" \
     || fail "Suite 15c output: $out_15c"
 
   # 15d. JS Engine (`site/app.js`) 1-to-1 Mathematical Conformance vs `proofs/znav_spec.py`
