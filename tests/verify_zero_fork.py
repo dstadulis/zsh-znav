@@ -67,7 +67,8 @@ def main() -> int:
         home_dir = tmp / "home"
         data_dir = tmp / "data"
         home_dir.mkdir()
-        data_dir.mkdir()
+        data_dir.mkdir(mode=0o700)
+        os.chmod(data_dir, 0o700)
 
         # Create realistic developer directories inside sandbox HOME
         for d in [
@@ -213,11 +214,18 @@ def main() -> int:
                 'j sr && [[ $PWD == */SCRIPT.REPOS ]] && j cr znav && [[ $PWD == */CODE.REPOSITORIES/znav ]]',
             )
             run_step("znav_list_empty_PATH", "znav list >/dev/null")
+            run_step(
+                "znav_open_print_empty_PATH",
+                'znav open -p cr >/dev/null && znav open -p cr/znav >/dev/null && znav open -p --record cr >/dev/null',
+            )
             run_step("znav_explain_cr_empty_PATH", "znav explain cr >/dev/null")
             run_step("znav_stats_empty_PATH", "znav stats >/dev/null")
             run_step("znav_compact_atomic_empty_PATH", "znav compact")
             run_step("znav_import_cdr_empty_PATH", f"znav import --cdr --file {str(cdr_file)!r}")
             run_step("znav_prune_empty_PATH", "znav prune")
+            run_step("znav_doctor_baseline_empty_PATH", "znav doctor >/dev/null")
+            run_step("znav_doctor_json_baseline_empty_PATH", "znav doctor --json >/dev/null")
+            run_step("znav_doctor_quiet_baseline_empty_PATH", "znav doctor -q >/dev/null")
 
             run_step(
                 "p10k_setup_and_reload_empty_PATH",
@@ -250,6 +258,9 @@ def main() -> int:
                 '[[ -z $ZNAV_PWD_CODE ]] && '
                 'prompt_dir && [[ $_LAST_P10K_DIR == "~" ]]',
             )
+            run_step("znav_doctor_post_p10k_empty_PATH", "znav doctor >/dev/null")
+            run_step("znav_doctor_json_post_p10k_empty_PATH", "znav doctor --json >/dev/null")
+            run_step("znav_doctor_quiet_post_p10k_empty_PATH", "znav doctor -q >/dev/null")
 
             # Positive control: prove that even a single empty command substitution `$(:)`
             # is immediately caught by the XNU Mach rusage_info_v4 oracle!

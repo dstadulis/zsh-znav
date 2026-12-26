@@ -198,6 +198,7 @@ Full methodology, baseline configurations, and ergonomic breakdown: [`benchmarks
 | Command | Description |
 | :--- | :--- |
 | `j <tokens...>` / `znav jump [-p] <tokens...>` | Jump to winning directory (supports subpaths: `j cr zsh-znav`, `j cr/zsh-znav`, `-p` to print path) |
+| `j -o <tokens...>` / `znav open [-p\|-n] [toks]` | Resolve directory (with `~/` expansion & `$HOME` auto-seed fallback), record visit, and open Finder |
 | `znav query [--colon] <tokens...>` | Resolve query `resolve(Q)` to stdout without changing `$PWD` |
 | `j -l` / `znav list [-n K] [--tsv]` | Display ranked table of `~code`, `~[code]`, $\Lambda$, decayed weight, $P(d)$, and path |
 | `j -e <code\|dir>` / `znav explain [code\|dir]` | Inspect $K(d)$ candidate lattice and exact reason any earlier candidate was skipped |
@@ -208,6 +209,7 @@ Full methodology, baseline configurations, and ergonomic breakdown: [`benchmarks
 | `znav prune` | Prune deleted directories from database and unhash stale `hash -d` entries |
 | `znav compile` | Bytecode-compile plugin files and `functions/*` into `.zwc` wordcode via `zcompile` |
 | `znav init [--auto-cd] [--no-cmd]` | Enable `AUTO_CD` + `CDABLE_VARS` and/or disable the wrapper command |
+| `znav doctor [-q] [--json]` | Run read-only, zero-fork diagnostics on storage hygiene, locks, hooks, P10k, and macOS shortcut |
 
 ### Environment / Shell Parameters
 | Parameter | Default | Meaning |
@@ -222,6 +224,21 @@ Full methodology, baseline configurations, and ergonomic breakdown: [`benchmarks
 | `ZNAV_P10K_PROMPT` | `both` | Powerlevel10k prompt mode: `both` (readable `dir` + `~code` segment), `shortcode`, `path`, `off` |
 | `ZNAV_PWD_CODE` | `""` *(read-only state)* | Active $O(1)$ shortcode of `${PWD:A}` (`""` when `$PWD == $HOME` or unmapped) |
 | `ZNAV_AUTO_SEED` | `1` | Automatically seed `$HOME` depth-1 subdirectories when database is empty |
+
+---
+
+### Global macOS Shortcut HUD (`znav-finder`, Zero Third-Party Apps)
+
+Open any directory in **Finder from any macOS application in $O(1)$** (1 chord + 2-char shortcode + `⏎`):
+
+```sh
+make install-macos-shortcut                       # Installs ~/.local/bin/znav-finder + LaunchAgent (default: ⌥⌘G)
+./macos/install-macos-shortcut.sh --hotkey opt+space  # Or pick any custom modifier+key chord
+make uninstall-macos-shortcut                     # Cleanly stops & removes LaunchAgent + binary
+```
+
+- **Zero Accessibility Permissions**: Uses macOS Carbon `RegisterEventHotKey` (`HIToolbox`) + a native AppKit floating HUD (`NSPanel`).
+- **Single Source of Truth**: Mirrors `zsh-znav`'s exact `znav list --tsv` bijection with live ranked previews, `cr/sub` subpath previews, automatic `$HOME` seeding for newly created Finder folders, `⌘⏎` for a guaranteed new Finder window, and asynchronous WAL visit recording so Finder jumps stay synchronized with terminal frecency.
 
 ---
 

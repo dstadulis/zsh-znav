@@ -2,7 +2,8 @@
 # _znav — Pure-Zsh Completion for znav & j (Zero Forks)
 
 emulate -L zsh
-setopt extended_glob warn_create_global typeset_silent no_short_loops
+(( $+_comp_options )) && setopt local_options "${_comp_options[@]}"
+setopt local_options extended_glob warn_create_global typeset_silent no_short_loops
 
 _znav_complete_codes() {
   emulate -L zsh
@@ -53,6 +54,8 @@ _znav_complete_jump_args() {
       local -a _jopts=(
         '-l:list ranked directories and shortcodes'
         '--list:list ranked directories and shortcodes'
+        '-o:resolve directory and open in Finder'
+        '--open:resolve directory and open in Finder'
         '-p:print resolved path without changing directory'
         '--print:print resolved path without changing directory'
         '-s:show Shannon entropy and keystroke statistics'
@@ -100,6 +103,7 @@ fi
 if (( CURRENT == 2 )); then
   local -a _subcmds=(
     'jump:jump to highest-ranked matching directory'
+    'open:resolve directory and open it in Finder'
     'query:print resolved target directory without cd'
     'list:display ranked directories, shortcodes and scores'
     'explain:inspect candidate lattice K(d) and collision reasons'
@@ -110,6 +114,7 @@ if (( CURRENT == 2 )); then
     'prune:remove deleted directories from database'
     'compile:zcompile plugin and autoload functions to bytecode'
     'init:configure AUTO_CD and CDABLE_VARS integration'
+    'doctor:run read-only diagnostics on storage, locks, hooks, and runtime'
     'help:display usage summary'
   )
   _describe -t commands 'znav subcommand' _subcmds
@@ -124,7 +129,7 @@ shift words
 
 integer _rc=1
 case $_sub in
-  (jump|cd|j|query|resolve)
+  (jump|cd|j|open|finder|query|resolve)
     _znav_complete_jump_args && _rc=0
     ;;
   (explain)
@@ -164,6 +169,16 @@ case $_sub in
       '--no-cmd:disable wrapper command function'
     )
     _describe -t options 'init option' _iopts && _rc=0
+    ;;
+  (doctor)
+    local -a _dopts=(
+      '-q:show only warnings and failures (silent when healthy)'
+      '--quiet:show only warnings and failures (silent when healthy)'
+      '--json:output machine-readable RFC 8259 JSON report'
+      '-h:display doctor help message'
+      '--help:display doctor help message'
+    )
+    _describe -t options 'doctor option' _dopts && _rc=0
     ;;
 esac
 
