@@ -5,7 +5,10 @@ emulate -L zsh
 setopt extended_glob warn_create_global typeset_silent no_short_loops
 
 (( ZSH_SUBSHELL == 0 )) || return 0
+local -a _znav_pending_wcomp=("$ZNAV_DATA_DIR"/wal.compacting(N) "$ZNAV_DATA_DIR"/wal.compacting.*(N))
 if (( _ZNAV_WAL_LINES > 0 )) && [[ -f "$ZNAV_DATA_DIR/wal.log" ]]; then
+  _znav_compact_impl 1
+elif (( ${#_znav_pending_wcomp} > 0 )); then
   _znav_compact_impl 1
 fi
 return 0
