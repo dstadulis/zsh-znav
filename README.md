@@ -155,29 +155,29 @@ By default, Zsh's `%~` prompt escape contracts `$PWD` to the longest matching en
 <!-- BEGIN ZNAV_BENCHMARKS -->
 ## Performance Benchmarks
 
-Measured via `zsh/datetime` `$EPOCHREALTIME` in isolated `/tmp` sandboxes on **Apple M1 (Virtual) (`arm64`)**, **macOS 26.7.2**, **Zsh `5.9`** (**1000 iterations** per data point after warm-up; `zoxide 0.10.0` isolated via `_ZO_DATA_DIR`). Re-run locally via `make bench` (`zsh benchmarks/run_bench.zsh`).
+Measured via `zsh/datetime` `$EPOCHREALTIME` in isolated `/tmp` sandboxes on **Apple M1 (Virtual) (`arm64`)**, **macOS 26.7.3**, **Zsh `5.9`** (**1000 iterations** per data point after warm-up; `zoxide 0.11.0` isolated via `_ZO_DATA_DIR`). Re-run locally via `make bench` (`zsh benchmarks/run_bench.zsh`).
 
 ### 1. `chpwd` Hook Wall-Clock Latency (µs / op)
 
 | Engine / Mechanism | Complexity | Forks / `cd` | $N = 50$ (µs/op) | $N = 500$ (µs/op) | $N = 2000$ (µs/op) | Speedup vs `cdr` ($N=2000$) | Speedup vs `zoxide` ($N=2000$) |
 | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| **`znav` (`_znav_chpwd`)** | **$O(1)$ WAL** | **`0`** | **1034.77** | **857.48** | **1378.53** | **221.6x faster** | **5.8x faster** |
-| Zsh `cdr` (`chpwd_recent_dirs`) | $O(N)$ rewrite | `0` | 1286.98 | 23165.90 | 305528.01 | 1.0x | 0.0x |
-| Minimal External-Fork Floor (`/usr/bin/true`) | $O(1)$ no-op | `1` | 5206.88 | 4585.59 | 4332.49 | — | — |
-| `zoxide 0.10.0` (`__zoxide_hook`) | External DB | `2` + `1 exec` | 6934.35 | 10872.09 | 7938.20 | — | 1.0x |
+| **`znav` (`_znav_chpwd`)** | **$O(1)$ WAL** | **`0`** | **935.10** | **738.38** | **974.48** | **273.4x faster** | **5.8x faster** |
+| Zsh `cdr` (`chpwd_recent_dirs`) | $O(N)$ rewrite | `0` | 1144.28 | 21698.76 | 266395.05 | 1.0x | 0.0x |
+| Minimal External-Fork Floor (`/usr/bin/true`) | $O(1)$ no-op | `1` | 3347.79 | 2397.73 | 2138.85 | — | — |
+| `zoxide 0.11.0` (`__zoxide_hook`) | External DB | `2` + `1 exec` | 6047.43 | 6169.43 | 5665.77 | — | 1.0x |
 
 ### 2. Jump & Inline Path Expansion Latency (µs / op at $N = 500$)
 
 | Operation | Mechanism | Works in Arbitrary Path Args (`vim ...`)? | Forks / Op | Latency (µs/op) | Relative to External Jump |
 | :--- | :--- | :---: | :---: | ---: | ---: |
-| **`~cr` (`znav` static named dir)** | **Zsh C `nameddirtab` hash lookup** | **Yes (`vim ~cr/f`)** | **`0`** | **0.70** | **18508.6x faster** |
-| **`~[cr]` (`znav` dynamic hook)** | **`_znav_directory_name n` hook** | **Yes (`vim ~[cr]/f`)** | **`0`** | **81.32** | **159.3x faster** |
-| **`cd ~cr` (jump + `znav` `chpwd`)** | **C `nameddirtab` + `builtin cd` + WAL** | **Yes (bare `cr` w/ `AUTO_CD`)** | **`0`** | **1094.16** | **11.8x faster** |
-| **`j cr` (`znav` CLI jump + `chpwd`)** | **`resolve(cr)` + `builtin cd` + WAL** | `cd` jump (+ subpath `j cr sub`) | **`0`** | **1157.27** | **11.2x faster** |
-| `~[1]` (`zsh_directory_name_cdr`) | Re-reads & lexes `.chpwd-recent-dirs` | Yes (unstable index!) | `0` | 5742.48 | — |
-| `cdr 1` (jump + `cdr` `chpwd`) | $O(N)$ read + `cd` + $O(N)$ rewrite | `cd` jump | `0` | 27200.66 | — |
-| Minimal External-Fork Jump Floor | `$(/bin/echo $dir) && cd -q` | No | `1` | 2862.65 | — |
-| `zoxide 0.10.0` (`z <query>`) | 3 subshells + `zoxide query` + `zoxide add` | No | `5` + `2 exec` | 12955.99 | 1.0x |
+| **`~cr` (`znav` static named dir)** | **Zsh C `nameddirtab` hash lookup** | **Yes (`vim ~cr/f`)** | **`0`** | **0.37** | **31286.5x faster** |
+| **`~[cr]` (`znav` dynamic hook)** | **`_znav_directory_name n` hook** | **Yes (`vim ~[cr]/f`)** | **`0`** | **44.54** | **259.9x faster** |
+| **`cd ~cr` (jump + `znav` `chpwd`)** | **C `nameddirtab` + `builtin cd` + WAL** | **Yes (bare `cr` w/ `AUTO_CD`)** | **`0`** | **704.06** | **16.4x faster** |
+| **`j cr` (`znav` CLI jump + `chpwd`)** | **`resolve(cr)` + `builtin cd` + WAL** | `cd` jump (+ subpath `j cr sub`) | **`0`** | **822.19** | **14.1x faster** |
+| `~[1]` (`zsh_directory_name_cdr`) | Re-reads & lexes `.chpwd-recent-dirs` | Yes (unstable index!) | `0` | 4800.69 | — |
+| `cdr 1` (jump + `cdr` `chpwd`) | $O(N)$ read + `cd` + $O(N)$ rewrite | `cd` jump | `0` | 26625.74 | — |
+| Minimal External-Fork Jump Floor | `$(/bin/echo $dir) && cd -q` | No | `1` | 2157.12 | — |
+| `zoxide 0.11.0` (`z <query>`) | 3 subshells + `zoxide query` + `zoxide add` | No | `5` + `2 exec` | 11575.99 | 1.0x |
 
 ### 3. Empirical Information Efficiency & Recall Churn (`Zipf(s = 1.2)`)
 
